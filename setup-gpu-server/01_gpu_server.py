@@ -653,6 +653,112 @@ def gpu_spec(value):
     return value
 
 
+def local_images(previous):
+    result = run([*DOCKER, "image", "ls", "--no-trunc", "--format", "{{.ID}}|{{.Repository}}|{{.Tag}}"])
+    tags_by_id = {}
+    for line in result.stdout.splitlines():
+        fields = line.split("|")
+        need(len(fields) == 3 and re.fullmatch(r"sha256:[0-9a-f]{64}", fields[0]),
+             "无法识别 Docker 镜像列表，请在本机检查 docker image ls。")
+        image_id, repository, tag = fields
+        tags = tags_by_id.setdefault(image_id, set())
+        if repository not in ("", "<none>") and tag not in ("", "<none>"):
+            tags.add(f"{repository}:{tag}")
+
+    choices, aliases = {}, {}
+    images = sorted((", ".join(sorted(tags)) or "无标签", image_id) for image_id, tags in tags_by_id.items())
+    for number, (label, image_id) in enumerate(images, 1):
+        key = str(number)
+        short_id = image_id[7:19]
+        choices[key] = (f"{label}  [{short_id}]", image_id)
+        aliases[image_id] = key
+        aliases[short_id] = None if short_id in aliases else key
+        aliases.update(dict.fromkeys(tags_by_id[image_id], key))
+
+    # Older settings may contain a bare repository name, a digest or a partial ID.
+    if previous and previous not in aliases and choices:
+        old = run([*DOCKER, "image", "inspect", "--format", "{{.Id}}", "--", previous], check=False)
+        if old.returncode == 0:
+            aliases[previous] = aliases.get(old.stdout.strip())
+    return choices, aliases
+
+
+def local_gpus(previous):
+    choices, aliases = {}, {}
+    parent = None
+    for line in run(["nvidia-smi", "-L"]).stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        card = re.fullmatch(r"GPU\s+([0-9]+):\s*(.+?)\s+\(UUID:\s*(GPU-[^()\s]+)\)", line)
+        if card:
+            key, name, uuid = card.groups()
+            parent = key
+        else:
+            instance = re.fullmatch(r"(MIG\s+.+?)\s+Device\s+([0-9]+):\s*\(UUID:\s*(MIG-[^()\s]+)\)", line)
+            if not instance:
+                parent = None
+                continue
+            need(parent is not None, "无法确定 MIG 实例所属的 GPU，请核对 nvidia-smi -L。")
+            name, device, uuid = instance.groups()
+            key = f"{parent}.{device}"
+        gpu_spec(uuid)
+        need(key not in choices and uuid not in aliases, "GPU 列表包含重复设备，请刷新。")
+        choices[key] = (f"{name}  {uuid}", uuid)
+        aliases[uuid] = key
+        if card:
+            aliases[key] = key
+
+    # Keep the exact selector of an existing container, including a previously
+    # entered index or unambiguous UUID prefix, so its launch signature matches.
+    if previous and previous not in aliases:
+        if previous.isascii() and previous.isdigit():
+            aliases[previous] = aliases.get(previous.lstrip("0") or "0")
+        elif previous.startswith(("GPU-", "MIG-")):
+            matches = [key for device, key in aliases.items() if device.lower().startswith(previous.lower())]
+            if len(matches) == 1:
+                aliases[previous] = matches[0]
+    saved_key = aliases.get(previous)
+    if saved_key is not None:
+        description, _ = choices[saved_key]
+        choices[saved_key] = (description, previous)
+    return choices, aliases
+
+
+def choose_local(label, inventory, previous, empty_hint, first_default=None):
+    while True:
+        try:
+            choices, aliases = inventory(previous)
+        except (SetupError, OSError, subprocess.SubprocessError) as exc:
+            print(f"读取 {label}列表失败。{exc}", file=sys.stderr)
+            choices, aliases = {}, {}
+        print(f"\n本机可选的 {label}")
+        for key, (description, _) in choices.items():
+            print(f"  {key}) {description}")
+        default = aliases.get(previous)
+        if not choices:
+            print(empty_hint)
+            default = "r"
+        elif previous and default is None:
+            print("上次选择的项目已不在列表中，请重新选择。")
+        elif not previous:
+            if first_default in choices:
+                default = first_default
+            elif len(choices) == 1:
+                default = next(iter(choices))
+        while True:
+            prompt = f"选择 {label}的编号（r 刷新，q 退出）" if choices else "回车刷新，q 退出"
+            answer = input(prompt + (f" [{default}]" if default is not None else "") + " > ").strip() or default
+            if answer == "q":
+                raise SetupError("已退出本次部署。")
+            if answer == "r":
+                break
+            key = answer if answer in choices else aliases.get(answer)
+            if key in choices:
+                return choices[key][1]
+            print("请输入列表中的编号、r 或 q。", file=sys.stderr)
+
+
 def size(value):
     need(re.fullmatch(r"[1-9][0-9]*[mMgG]", value), "请使用整数加 m 或 g，例如 512m 或 12g。")
     return value.lower()
@@ -957,8 +1063,10 @@ def gpu_settings(reply, previous):
     s = dict(previous)
     s.update(jump=jump, jump_port=jump_port, relay=reply["address"], relay_port=reply["port"])
     s["work"] = ask("要挂到 /work 的现有项目目录（绝对路径）", s.get("work"), project_path)
-    s["image"] = ask("本机已安装的 CUDA 项目镜像名或 ID", s.get("image"))
-    s["gpu"] = ask("要分配的 GPU 编号或单个设备 UUID", s.get("gpu", "0"), gpu_spec)
+    s["image"] = choose_local("Docker 镜像", local_images, s.get("image"),
+                              "没有可选的本地镜像。可在另一个终端导入或构建项目镜像，再回到这里刷新。")
+    s["gpu"] = choose_local("GPU 设备", local_gpus, s.get("gpu"),
+                            "没有可选的 GPU 设备。请在本机检查 nvidia-smi -L 后刷新。", first_default="0")
     options = [("container", "容器名", "dbg-gpu-debug", container_name),
                ("cpus", "CPU 数量上限", str(min(4, os.cpu_count() or 1)), cpu),
                ("mem", "主机内存上限", "12g", size), ("shm", "共享内存上限", "1g", size),
