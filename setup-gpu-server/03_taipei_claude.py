@@ -1,0 +1,632 @@
+#!/usr/bin/python3 -I
+"""台北 Claude 主机 · 安装转发、用户入口并验收。单文件，适用于 Ubuntu 24.04。"""
+import argparse
+import base64
+import contextlib
+import fcntl
+import grp
+import ipaddress
+import json
+import os
+import pwd
+import re
+import shlex
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+PACKET_FIELDS = {
+    "GPU1":   ("hop_login", "relay_login", "entry_host"),
+    "JUMP1":  ("id", "relay_login", "entry_host", "jump_host", "address", "port"),
+    "CLAUDE1": ("id", "jump_host", "relay_host", "client_login", "address", "port"),
+}
+
+SSH_DIR = Path("/etc/ssh")
+
+SSHD = "/usr/sbin/sshd"
+
+TCP_RELAY = 22022
+
+REMOTE_CHECK = r'''"""Runs in the container with the actual SSH login UID and prints no host identifiers."""
+import ctypes
+import os
+import socket
+import sys
+import tempfile
+from pathlib import Path
+
+
+def verify(ok, label):
+    if not ok:
+        raise SystemExit("未通过 · " + label)
+    print("通过 · " + label, flush=True)
+
+
+verify(os.geteuid() != 0 and os.getegid() != 0, "调试用户为非 root")
+verify(socket.gethostname() == "gpu-work" and Path.cwd() == Path("/work"), "容器名与工作目录")
+verify({name for _, name in socket.if_nameindex()} == {"lo"}, "容器网络仅有回环接口")
+resolver = [line.partition("#")[0].split() for line in Path("/etc/resolv.conf").read_text().splitlines()]
+verify(all(row[1:] in (["127.0.0.1"], ["::1"]) for row in resolver if row and row[0] == "nameserver")
+       and all(row[1:] in ([], ["."]) for row in resolver if row and row[0] in ("domain", "search")),
+       "DNS 配置没有外部解析器或内部搜索域")
+verify(not Path("/var/run/docker.sock").exists(), "容器中没有 Docker 管理套接字")
+mounts = [line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+work = [row for row in mounts if row[4] == "/work"]
+verify(len(work) == 1 and "rw" in work[0][5].split(",") and not any(row[4].startswith("/work/") for row in mounts),
+       "/work 单一可读写挂载，无子挂载")
+with tempfile.NamedTemporaryFile(dir="/work/debug") as out:
+    out.write(b"ok")
+    out.flush()
+verify(True, "/work/debug 可写入并清理临时文件")
+if len(sys.argv) > 1 and sys.argv[1]:
+    sample = Path(sys.argv[1]).resolve()
+    verify(sample.is_relative_to("/work") and sample.is_file(), "所选文件位于 /work")
+    with sample.open("rb") as f:
+        f.read(1)
+    verify(True, "真实项目文件可读")
+try:
+    cuda = ctypes.CDLL("libcuda.so.1")
+    count = ctypes.c_int()
+    verify(cuda.cuInit(0) == 0 and cuda.cuDeviceGetCount(ctypes.byref(count)) == 0 and count.value == 1,
+           "CUDA 驱动初始化且只可见一个计算设备")
+    dev = ctypes.c_int()
+    ctx = ctypes.c_void_p()
+    verify(cuda.cuDeviceGet(ctypes.byref(dev), 0) == 0 and cuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev) == 0
+           and cuda.cuCtxSetCurrent(ctx) == 0, "建立 GPU 计算上下文")
+    ptr = ctypes.c_uint64()
+    verify(cuda.cuMemAlloc_v2(ctypes.byref(ptr), ctypes.c_size_t(1)) == 0, "GPU 显存分配")
+    try:
+        result = ctypes.c_ubyte()
+        verify(cuda.cuMemsetD8_v2(ptr, 37, ctypes.c_size_t(1)) == 0
+               and cuda.cuMemcpyDtoH_v2(ctypes.byref(result), ptr, ctypes.c_size_t(1)) == 0 and result.value == 37,
+               "从 GPU 显存写入并读回 1 字节")
+    finally:
+        cuda.cuMemFree_v2(ptr)
+except OSError as exc:
+    raise SystemExit("CUDA 驱动库加载失败，请检查 NVIDIA Container Toolkit 和容器镜像。") from exc
+'''
+
+class SetupError(Exception):
+    pass
+
+
+def need(ok, message):
+    if not ok:
+        raise SetupError(message)
+
+
+def run(argv, *, data=None, check=True, timeout=45):
+    p = subprocess.run([str(a) for a in argv], input=data, text=True, capture_output=True, timeout=timeout)
+    if check and p.returncode:
+        detail = p.stderr.strip() or p.stdout.strip() or f"退出码 {p.returncode}"
+        raise SetupError(f"{Path(argv[0]).name} 运行失败\n{detail}")
+    return p
+
+
+def ask(label, default=None, validate=None):
+    while True:
+        value = input(f"{label}" + (f" [{default}]" if default is not None else "") + " > ").strip()
+        value = value or (str(default) if default is not None else "")
+        try:
+            need(bool(value), "此项必填。")
+            return validate(value) if validate else value
+        except (ValueError, SetupError) as exc:
+            print(exc, file=sys.stderr)
+
+
+def confirm(label):
+    return input(label + " [y/N] > ").strip().lower() in ("y", "yes")
+
+
+def port(value):
+    need(value.isascii() and value.isdigit() and 1 <= int(value) <= 65535, "请输入 1 到 65535 的端口。")
+    return str(int(value))
+
+
+def host(value):
+    try:
+        addr = ipaddress.ip_address(value)
+        need(addr.version == 4, "这组脚本使用 IPv4。可填 IPv4 或解析为 IPv4 的 DNS 名称。")
+        return str(addr)
+    except ValueError:
+        pass
+    need(len(value) <= 253 and all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", s)
+                                  for s in value.split(".")), "请输入 IPv4 或普通 DNS 名称。")
+    return value.lower()
+
+
+def public_key(line):
+    fields = line.strip().split()
+    need(len(fields) >= 2 and fields[0] == "ssh-ed25519", "请粘贴以 ssh-ed25519 开头的一整行公钥。")
+    try:
+        wire = base64.b64decode(fields[1], validate=True)
+    except ValueError:
+        wire = b""
+    prefix = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
+    need(len(wire) == len(prefix) + 32 and wire.startswith(prefix), "Ed25519 公钥格式不正确。")
+    return "ssh-ed25519 " + base64.b64encode(wire).decode("ascii")
+
+
+def root():
+    need(os.geteuid() == 0, "本步骤须在指定服务器用 sudo 执行。")
+
+
+def human_user():
+    need(os.geteuid() != 0 and not os.environ.get("SUDO_USER"), "用户阶段未切换为 Claude 的普通用户，已停止写入。")
+
+
+def directory(path, mode=0o755):
+    path = Path(path)
+    need(not path.is_symlink(), f"目录是符号链接，请管理员检查 {path}")
+    try:
+        path.mkdir(mode=mode, parents=True)
+    except FileExistsError:
+        pass
+    else:
+        path.chmod(mode)
+    need(path.is_dir(), f"目录不可用 {path}")
+    return path
+
+
+def root_dir(path, mode=0o755):
+    path = directory(path, mode)
+    for p in (path, *path.parents):
+        s = p.lstat()
+        need(stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and not (s.st_mode & 0o022),
+             f"管理目录须由 root 控制且不能由其他用户写入 {p}")
+    return path
+
+
+def public_config_dir(path):
+    path = root_dir(path)
+    # sshd checks authorized_keys as the login uid. Only search permission is needed on parents.
+    path.chmod(stat.S_IMODE(path.stat().st_mode) | 0o011)
+    return path
+
+
+def original(path):
+    path = Path(path)
+    need(not path.is_symlink(), f"请先核对符号链接 {path}")
+    if not path.exists():
+        return None
+    need(path.is_file(), f"预期为普通文件 {path}")
+    return path.read_text()
+
+
+def atomic(path, content, mode=0o644):
+    path = Path(path)
+    old = original(path)
+    if old == content:
+        changed_mode = stat.S_IMODE(path.stat().st_mode) != mode
+        if changed_mode:
+            path.chmod(mode)
+        return changed_mode
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            os.fchmod(f.fileno(), mode)
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True
+
+
+def agree_replacement(path, content, description):
+    old = original(path)
+    if old is not None and old.strip() != content.strip():
+        need(confirm(f"{description}与现有记录不同。已核实并允许更换吗"), "保留现有记录。")
+
+
+@contextlib.contextmanager
+def locked(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SetupError("本步骤已有另一个实例运行。") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def account(name, home, shell):
+    try:
+        u = pwd.getpwnam(name)
+    except KeyError:
+        run(["useradd", "--system", "--user-group", "--no-create-home", "--home-dir", home, "--shell", shell, name])
+        u = pwd.getpwnam(name)
+    need(u.pw_uid != 0 and u.pw_gid != 0 and u.pw_shell in (shell, "/bin/bash", "/bin/sh", "/usr/sbin/nologin")
+         and set(os.getgrouplist(name, u.pw_gid)) == {u.pw_gid}
+         and grp.getgrgid(u.pw_gid).gr_name == name,
+         f"{name} 已存在且不符合专用低权限账号要求。请先核对该账号。")
+    need(run(["passwd", "-S", name]).stdout.split()[1] == "L", f"{name} 的密码未锁定，请先核对。")
+    return u
+
+
+def keypair(path, *, account_name=None, interactive=False):
+    path = Path(path)
+    pub = Path(str(path) + ".pub")
+    need(not path.is_symlink() and not pub.is_symlink(), f"密钥路径不能是符号链接 {path}")
+    if not path.exists():
+        need(not pub.exists(), f"只找到公钥。请先核对已有密钥 {path}")
+        cmd = ["ssh-keygen", "-q", "-t", "ed25519", "-C", "gpu-debug", "-f", str(path)]
+        if not interactive:
+            cmd += ["-N", ""]
+        if account_name:
+            cmd = ["runuser", "-u", account_name, "--", *cmd]
+        if subprocess.run(cmd).returncode:
+            raise SetupError("密钥生成失败。")
+    expected_uid = pwd.getpwnam(account_name).pw_uid if account_name else os.geteuid()
+    need(path.is_file() and path.stat().st_uid == expected_uid and path.stat().st_mode & 0o077 == 0,
+         f"私钥属主或权限不正确 {path}")
+    need(pub.is_file(), f"缺少配套的 .pub 公钥 {pub}。请从已有私钥恢复公钥后重试。")
+    key = public_key(pub.read_text())
+    # Passing the file descriptor prevents ssh-keygen from substituting the adjacent .pub file.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == expected_uid and not info.st_mode & 0o077,
+             f"私钥属主或权限不正确 {path}")
+        result = subprocess.run(["ssh-keygen", "-lf", "/dev/stdin"], stdin=source, capture_output=True, text=True, timeout=10)
+    need(result.returncode == 0 and len(result.stdout.split()) >= 2, f"无法读取 OpenSSH 私钥的公开指纹 {path}")
+    actual = result.stdout.split()[1]
+    expected = run(["ssh-keygen", "-lf", "-"], data=key + "\n").stdout.split()[1]
+    need(actual == expected, f"公钥与本机现有私钥的指纹不符 {pub}")
+    return key
+
+
+def managed(text, name, block, prepend=False):
+    start, end = "# BEGIN " + name, "# END " + name
+    lines = text.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == start]
+    ends = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == end]
+    need(len(starts) == len(ends) <= 1 and (not starts or starts[0] < ends[0]), "已有配置标记不完整，请先检查。")
+    chunk = start + "\n" + block.rstrip() + "\n" + end + "\n"
+    if starts:
+        return "".join(lines[:starts[0]]) + chunk + "".join(lines[ends[0]+1:])
+    if prepend:
+        return chunk + text
+    return text + ("\n" if text and not text.endswith("\n") else "") + chunk
+
+
+def transport_match(user, target):
+    hop = user == "dbg-hop"
+    return "\n".join([
+        f"Match User {user}", "    AuthorizedKeysFile /etc/ssh/dbg-keys/%u",
+        "    AuthenticationMethods publickey", "    PubkeyAuthentication yes", "    PasswordAuthentication no",
+        "    KbdInteractiveAuthentication no", "    MaxSessions 0",
+        f"    AllowTcpForwarding {'local' if hop else 'remote'}",
+        f"    PermitOpen {target if hop else 'none'}", f"    PermitListen {'none' if hop else target}",
+        "    GatewayPorts no", "    AllowStreamLocalForwarding no", "    AllowAgentForwarding no",
+        "    X11Forwarding no", "    PermitTunnel no", "    PermitTTY no", "    PermitUserRC no",
+    ]) + "\n"
+
+
+def effective(cmd):
+    return {k: v for k, v in (line.split(" ", 1) for line in run(cmd).stdout.splitlines() if " " in line)}
+
+
+def transport_setup(user, key, target):
+    cfg = SSH_DIR / "sshd_config"
+    directory("/run/sshd")
+    hop = user == "dbg-hop"
+    authdir = public_config_dir(SSH_DIR / "dbg-keys")
+    other = "dbg-relay" if hop else "dbg-hop"
+    need(not (authdir / other).exists(), "本机已经配置了另一台台北服务器的角色，请切换到正确的主机。")
+    auth = authdir / user
+    line = 'restrict,port-forwarding,command="/usr/sbin/nologin",' + ('permitopen' if hop else 'permitlisten') + '="' + target + '" ' + key + "\n"
+    agree_replacement(auth, line, "该专用账号的授权")
+    account(user, "/nonexistent", "/usr/sbin/nologin")
+    old = original(cfg)
+    need(old is not None, "找不到 Ubuntu 默认 sshd_config。")
+    proposed = managed(old, "gpu-debug " + user, transport_match(user, target))
+    with tempfile.NamedTemporaryFile(mode="w", dir=SSH_DIR) as test:
+        test.write(proposed)
+        test.flush()
+        run([SSHD, "-t", "-f", test.name])
+        eff = effective([SSHD, "-T", "-f", test.name, "-C", f"user={user},host=localhost,addr=127.0.0.1"])
+    expected = {"maxsessions":"0", "allowtcpforwarding":"local" if hop else "remote", "disableforwarding":"no",
+                "permitopen":target if hop else "none", "permitlisten":"none" if hop else target, "gatewayports":"no",
+                "authorizedkeysfile":"/etc/ssh/dbg-keys/%u", "authenticationmethods":"publickey",
+                "allowstreamlocalforwarding":"no", "allowagentforwarding":"no", "permittunnel":"no", "permittty":"no"}
+    for field, value in expected.items():
+        need(eff.get(field) == value, f"现有 sshd 规则覆盖 {field}，请先检查。原 sshd 配置仍保留。")
+    need(eff.get("usepam") == "yes",
+         "本安装使用密码已锁定的服务账号，需要 Ubuntu 默认的 UsePAM yes。请管理员核对现有认证策略。")
+    if any(k in eff for k in ("allowusers", "allowgroups", "denyusers", "denygroups")):
+        print(f"本机 sshd 配置了账号准入名单。请在既有规则中核对 {user} 及实际上一跳来源的登录资格。")
+    mode = stat.S_IMODE(cfg.stat().st_mode)
+    if old != proposed:
+        # Never overwrite the first pre-install backup; retain the immediate original for rollback in memory.
+        backup = cfg.with_name("sshd_config.before-gpu-debug")
+        if not backup.exists():
+            atomic(backup, old, 0o600)
+        atomic(cfg, proposed, mode)
+        try:
+            run(["systemctl", "reload", "ssh.service"])
+        except BaseException:
+            atomic(cfg, old, mode)
+            run(["systemctl", "reload", "ssh.service"], check=False)
+            raise
+    atomic(auth, line)
+    run(["runuser", "-u", user, "--", "test", "-r", auth])
+    opts = run([SSHD, "-T"]).stdout.splitlines()
+    for item in opts:
+        if item.startswith("hostkey "):
+            pub = Path(item.split(" ", 1)[1] + ".pub")
+            if pub.is_file() and pub.read_text().startswith("ssh-ed25519 "):
+                return public_key(pub.read_text())
+    raise SetupError("该 sshd 没有找到启用的 Ed25519 主机公钥。请管理员检查 HostKey，再运行本步骤。")
+
+
+def parse_packet(line, stage, expected_id=None):
+    label, _, body = line.strip().partition(" ")
+    need(label == stage and len(body) < 2500, f"请从对应终端复制以 {stage} 开头的完整一行。")
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        raise SetupError("这一行不完整，请重新复制整行。") from None
+    need(isinstance(data, dict) and set(data) == set(PACKET_FIELDS[stage])
+         and all(isinstance(v, str) for v in data.values()), "这行配置的字段不匹配，请重新复制。")
+    for key in PACKET_FIELDS[stage]:
+        if key == "id":
+            need(bool(re.fullmatch(r"[a-f0-9]{20}", data[key])), "调试入口标识格式有误。")
+        elif key == "address":
+            data[key] = host(data[key])
+        elif key == "port":
+            data[key] = port(data[key])
+        else:
+            data[key] = public_key(data[key])
+    need(expected_id is None or data.get("id") == expected_id, "这一行来自另一个 GPU 调试入口。")
+    return data
+
+
+def receive(stage, source, expected_id=None):
+    return ask(f"粘贴{source}显示的 {stage} 整行", validate=lambda line: parse_packet(line, stage, expected_id))
+
+
+def give(stage, data, destination):
+    line = stage + " " + json.dumps(data, ensure_ascii=True, separators=(",", ":"))
+    parse_packet(line, stage)
+    print(f"\n复制下面一整行，粘贴到{destination}正在等待的窗口。\n{line}\n", flush=True)
+
+
+def start_wizard(title, run_wizard):
+    parser = argparse.ArgumentParser(description=title, epilog="直接运行本文件即可进入引导。")
+    parser.parse_args()
+    print(title, flush=True)
+    try:
+        run_wizard()
+    except (SetupError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt, EOFError) as exc:
+        print(f"\n操作已停止。{exc or '输入结束。'}", file=sys.stderr)
+        sys.exit(1)
+
+
+def menu_choice(value, choices):
+    need(len(value) == 1 and value in choices, "请输入菜单中的一个数字。")
+    return value
+
+def relay_listeners():
+    result = run(["ss", "-H", "-lnt", "sport", "=", ":" + str(TCP_RELAY)])
+    return {row.split()[3] for row in result.stdout.splitlines() if row.strip()}
+
+
+def client_block(agent="none"):
+    return f"""Host gpu-debug
+    HostName 127.0.0.1
+    AddressFamily inet
+    Port {TCP_RELAY}
+    User dbg-run
+    HostKeyAlias dbg-gpu-service
+    HostKeyAlgorithms ssh-ed25519
+    IdentityFile ~/.ssh/id_ed25519_dbg_gpu
+    IdentityAgent {agent}
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+    UserKnownHostsFile ~/.ssh/known_hosts_dbg_gpu
+    GlobalKnownHostsFile /dev/null
+    UpdateHostKeys no
+    ForwardAgent no
+    ClearAllForwardings yes
+    ControlMaster no
+    ControlPath none
+    ProxyJump none
+    BatchMode yes
+    LogLevel ERROR
+    RequestTTY no
+    PermitLocalCommand no
+    ConnectTimeout 10
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+Host *
+"""
+
+
+def check_client(opts):
+    wanted = {"hostname": "127.0.0.1", "port": str(TCP_RELAY), "user": "dbg-run", "hostkeyalias": "dbg-gpu-service",
+              "stricthostkeychecking": "true", "forwardagent": "no", "clearallforwardings": "yes",
+              "identitiesonly": "yes", "batchmode": "yes", "hostkeyalgorithms": "ssh-ed25519"}
+    for key, value in wanted.items():
+        need(opts.get(key) == value or (key == "stricthostkeychecking" and opts.get(key) == "yes"),
+             "GPU SSH 别名的实际配置不匹配，请检查 " + key)
+    need(opts.get("proxycommand", "none") == "none" and opts.get("proxyjump", "none") == "none"
+         and opts.get("controlpath", "none") == "none", "现有 SSH 配置为该别名增加了代理或复用套接字。")
+    pin = os.path.expanduser(opts["userknownhostsfile"])
+    need(pin == str(Path.home() / ".ssh/known_hosts_dbg_gpu"), "实际 SSH 配置没有使用专用主机指纹文件。")
+
+
+def install_client(pub):
+    human_user()
+    sshdir = directory(Path.home() / ".ssh", 0o700)
+    need(sshdir.stat().st_uid == os.geteuid() and not sshdir.stat().st_mode & 0o022, "请检查 ~/.ssh 的属主和写权限。")
+    with locked(sshdir / ".gpu-debug-setup.lock"):
+        known = sshdir / "known_hosts_dbg_gpu"
+        keyline = "dbg-gpu-service " + pub + "\n"
+        agree_replacement(known, keyline, "GPU 服务的主机指纹")
+        cfg = sshdir / "config"
+        old = original(cfg) or ""
+        current = effective(["ssh", "-G", "gpu-debug"])
+        if "# BEGIN gpu-debug client" not in old:
+            explicit = re.search(r"(?im)^\s*host\s+(?:[^\n#]*\s)?gpu-debug(?:\s|$)", old)
+            reserved = current.get("hostname") != "gpu-debug" or explicit
+            need(not reserved or (current.get("hostname") == "127.0.0.1" and current.get("port") == str(TCP_RELAY)
+                                  and current.get("user") == "dbg-run"),
+                 "gpu-debug 别名已指向另一个目标。请先为原目标改用其他别名。")
+        identity = sshdir / "id_ed25519_dbg_gpu"
+        if not identity.exists():
+            print("正在创建调试密钥。下一个提示可设置密钥口令，也可回车留空。", flush=True)
+        key = keypair(identity, interactive=True)
+        agent = identity_agent(identity)
+        proposed = managed(old, "gpu-debug client", client_block(agent), prepend=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=sshdir) as f:
+            f.write(proposed)
+            f.flush()
+            check_client(effective(["ssh", "-G", "-F", f.name, "gpu-debug"]))
+        if old and proposed != old:
+            backup = sshdir / "config.before-gpu-debug"
+            if not backup.exists():
+                atomic(backup, old, 0o600)
+        atomic(known, keyline, 0o600)
+        atomic(cfg, proposed, 0o600)
+        check_client(effective(["ssh", "-G", "gpu-debug"]))
+        return key
+
+
+def verify(sample):
+    human_user()
+    check_client(effective(["ssh", "-G", "gpu-debug"]))
+    for _ in range(20):
+        seen = relay_listeners()
+        need(seen <= {f"127.0.0.1:{TCP_RELAY}"}, "22022 在其他接口监听，请核查端口占用。")
+        if seen:
+            break
+        time.sleep(0.5)
+    else:
+        raise SetupError("台北本机 22022 尚未监听。请到 GPU 窗口输入 s 查看隧道状态，处理后在这里重试。")
+    p = run(["ssh", "-T", "gpu-debug", "printf stdout-ok; printf stderr-ok >&2; exit 7"], check=False)
+    need((p.returncode, p.stdout, p.stderr) == (7, "stdout-ok", "stderr-ok"),
+         "SSH 回传未通过，请检查隧道、指纹、公钥及 ssh-agent。\n" + p.stderr)
+    print("通过 · 容器命令的标准输出、标准错误与退出码 7 均正确。")
+    remote = "python3 - " + shlex.quote(sample)
+    p = run(["ssh", "-T", "gpu-debug", remote], data=REMOTE_CHECK, check=False, timeout=120)
+    print(p.stdout, end="")
+    if p.stderr:
+        print(p.stderr, file=sys.stderr, end="")
+    need(p.returncode == 0, "端到端验收未通过，请核对上方的具体项目。")
+    print("通过 · 这条台北会话已在远端容器使用 CUDA。可启动 claude，在对话中让它通过 ssh gpu-debug 运行项目。")
+
+
+def choose_account():
+    def existing(name):
+        try:
+            user = pwd.getpwnam(name)
+        except KeyError:
+            raise SetupError("本机找不到这个用户。") from None
+        need(user.pw_uid != 0 and user.pw_gid != 0 and Path(user.pw_dir).is_absolute()
+             and Path(user.pw_dir).is_dir(), "请填平时运行 Claude 的普通账号。")
+        return user
+    default = os.environ.get("SUDO_USER")
+    return ask("台北主机上平时运行 Claude Code 的 Linux 用户名", default if default != "root" else None, existing)
+
+
+def become_user(user):
+    # Complete all machine-wide work first. There is no path back to root from the user phase.
+    os.initgroups(user.pw_name, user.pw_gid)
+    os.setresgid(user.pw_gid, user.pw_gid, user.pw_gid)
+    os.setresuid(user.pw_uid, user.pw_uid, user.pw_uid)
+    os.environ.clear()
+    os.environ.update(HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name,
+                      LANG="C.UTF-8", PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+    os.umask(0o077)
+    os.chdir(user.pw_dir)
+    need(os.getresuid() == (user.pw_uid,) * 3 and os.getresgid() == (user.pw_gid,) * 3, "无法切换至指定普通用户。")
+
+
+def identity_agent(identity):
+    # Keep an encrypted key usable by Claude without importing the Mac's agent into this session.
+    if run(["ssh-keygen", "-y", "-P", "", "-f", identity], check=False).returncode == 0:
+        return "none"
+    folder = directory(identity.parent / "gpu-debug-agent", 0o700)
+    need(folder.stat().st_uid == os.getuid() and not folder.stat().st_mode & 0o077, "专用 agent 目录权限应为 0700。")
+    sock = folder / "socket"
+    env = {**os.environ, "SSH_AUTH_SOCK": str(sock)}
+    if sock.exists() or sock.is_symlink():
+        file = sock.lstat()
+        need(stat.S_ISSOCK(file.st_mode) and file.st_uid == os.getuid(), "专用 agent 地址被其他文件占用。")
+        with socket.socket(socket.AF_UNIX) as probe:
+            try:
+                probe.connect(str(sock))
+            except ConnectionRefusedError:
+                sock.unlink()
+    if not sock.exists():
+        run(["ssh-agent", "-a", sock, "-s"])
+    test = ["ssh-add", "-T", str(identity) + ".pub"]
+    if subprocess.run(test, env=env, capture_output=True, timeout=10).returncode:
+        print("请为台北本机的专用 agent 解锁调试密钥。", flush=True)
+        need(subprocess.run(["ssh-add", str(identity)], env=env).returncode == 0, "调试密钥未能解锁。")
+    need(subprocess.run(test, env=env, capture_output=True, timeout=10).returncode == 0, "agent 未持有这把调试密钥。")
+    return "~/.ssh/gpu-debug-agent/socket"
+
+
+def repeat_step(action, *args):
+    while True:
+        try:
+            return action(*args)
+        except (SetupError, OSError, subprocess.SubprocessError) as exc:
+            print(f"\n{exc}", file=sys.stderr)
+            if input("处理后回车重试，输入 q 结束 > ").strip().lower() == "q":
+                raise SetupError("已结束本次操作。") from None
+
+
+def install_relay(key):
+    need(relay_listeners() <= {f"127.0.0.1:{TCP_RELAY}"}, "22022 已在其他接口监听，请先处理端口占用。")
+    return transport_setup("dbg-relay", key, f"127.0.0.1:{TCP_RELAY}")
+
+
+def wait_and_verify():
+    sample = input("等 GPU 终端显示“GPU 本地配置完成”后按回车验收。也可填写一个 /work 下的真实文件路径再回车 > ").strip()
+    repeat_step(verify, sample)
+
+
+def claude_wizard():
+    root()
+    with locked("/run/lock/dbg-relay-setup"):
+        claude_session()
+
+
+def claude_session():
+    user = choose_account()
+    if (SSH_DIR / "dbg-keys/dbg-relay").is_file():
+        action = ask("检测到已有配置。1 重新配对安装　2 仅验收或解锁已有密钥", "1", lambda v: menu_choice(v, "12"))
+        if action == "2":
+            become_user(user)
+            known = original(Path.home() / ".ssh/known_hosts_dbg_gpu") or ""
+            name, _, key = known.strip().partition(" ")
+            need(name == "dbg-gpu-service" and key and "\n" not in key, "此用户没有已登记的 GPU 主机公钥，请选择重新配对。")
+            repeat_step(install_client, public_key(key))
+            wait_and_verify()
+            return
+    data = receive("JUMP1", "台北跳板机")
+    relay_key = repeat_step(install_relay, data["relay_login"])
+    become_user(user)
+    client_key = repeat_step(install_client, data["entry_host"])
+    outgoing = {"id": data["id"], "jump_host": data["jump_host"], "relay_host": relay_key,
+                "client_login": client_key, "address": data["address"], "port": data["port"]}
+    give("CLAUDE1", outgoing, "原先打开的 GPU 服务器")
+    wait_and_verify()
+
+
+if __name__ == "__main__":
+    start_wizard("台北 Claude 主机 · 请保留窗口至 GPU 验收完成", claude_wizard)
