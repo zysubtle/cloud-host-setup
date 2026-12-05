@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""台北 Claude 主机 · 安装转发、用户入口并验收。单文件，适用于 Ubuntu 24.04。"""
+"""model_server · 安装转发、用户入口并验收。单文件，适用于 Ubuntu 24.04。"""
 import argparse
 import base64
 import contextlib
@@ -324,7 +324,7 @@ def transport_setup(user, key, target):
     hop = user == "dbg-hop"
     authdir = public_config_dir(SSH_DIR / "dbg-keys")
     other = "dbg-relay" if hop else "dbg-hop"
-    need(not (authdir / other).exists(), "本机已经配置了另一台台北服务器的角色，请切换到正确的主机。")
+    need(not (authdir / other).exists(), "本机已有 jumper 配置，请在 model_server 上运行本脚本。")
     auth = authdir / user
     line = 'restrict,port-forwarding,command="/usr/sbin/nologin",' + ('permitopen' if hop else 'permitlisten') + '="' + target + '" ' + key + "\n"
     agree_replacement(auth, line, "该专用账号的授权")
@@ -394,13 +394,13 @@ def parse_packet(line, stage, expected_id=None):
 
 
 def receive(stage, source, expected_id=None):
-    return ask(f"粘贴{source}显示的 {stage} 整行", validate=lambda line: parse_packet(line, stage, expected_id))
+    return ask(f"粘贴 {source} 显示的 {stage} 整行", validate=lambda line: parse_packet(line, stage, expected_id))
 
 
 def give(stage, data, destination):
     line = stage + " " + json.dumps(data, ensure_ascii=True, separators=(",", ":"))
     parse_packet(line, stage)
-    print(f"\n复制下面一整行，粘贴到{destination}正在等待的窗口。\n{line}\n", flush=True)
+    print(f"\n复制下面一整行，粘贴到 {destination} 的窗口。\n{line}\n", flush=True)
 
 
 def start_wizard(title, run_wizard):
@@ -514,7 +514,7 @@ def verify(sample):
             break
         time.sleep(0.5)
     else:
-        raise SetupError("台北本机 22022 尚未监听。请到 GPU 窗口输入 s 查看隧道状态，处理后在这里重试。")
+        raise SetupError("model_server 的 22022 端口尚未监听。请到 gpu_server 窗口输入 s 查看隧道状态，处理后在这里重试。")
     p = run(["ssh", "-T", "gpu-debug", "printf stdout-ok; printf stderr-ok >&2; exit 7"], check=False)
     need((p.returncode, p.stdout, p.stderr) == (7, "stdout-ok", "stderr-ok"),
          "SSH 回传未通过，请检查隧道、指纹、公钥及 ssh-agent。\n" + p.stderr)
@@ -525,7 +525,7 @@ def verify(sample):
     if p.stderr:
         print(p.stderr, file=sys.stderr, end="")
     need(p.returncode == 0, "端到端验收未通过，请核对上方的具体项目。")
-    print("通过 · 这条台北会话已在远端容器使用 CUDA。可启动 claude，在对话中让它通过 ssh gpu-debug 运行项目。")
+    print("通过 · model_server 已在 gpu_server 的容器中使用 CUDA。可启动 claude，在对话中让它通过 ssh gpu-debug 运行项目。")
 
 
 def choose_account():
@@ -538,7 +538,7 @@ def choose_account():
              and Path(user.pw_dir).is_dir(), "请填平时运行 Claude 的普通账号。")
         return user
     default = os.environ.get("SUDO_USER")
-    return ask("台北主机上平时运行 Claude Code 的 Linux 用户名", default if default != "root" else None, existing)
+    return ask("model_server 上平时运行 Claude Code 的 Linux 用户名", default if default != "root" else None, existing)
 
 
 def become_user(user):
@@ -574,7 +574,7 @@ def identity_agent(identity):
         run(["ssh-agent", "-a", sock, "-s"])
     test = ["ssh-add", "-T", str(identity) + ".pub"]
     if subprocess.run(test, env=env, capture_output=True, timeout=10).returncode:
-        print("请为台北本机的专用 agent 解锁调试密钥。", flush=True)
+        print("请为 model_server 上的专用 agent 解锁调试密钥。", flush=True)
         need(subprocess.run(["ssh-add", str(identity)], env=env).returncode == 0, "调试密钥未能解锁。")
     need(subprocess.run(test, env=env, capture_output=True, timeout=10).returncode == 0, "agent 未持有这把调试密钥。")
     return "~/.ssh/gpu-debug-agent/socket"
@@ -596,7 +596,7 @@ def install_relay(key):
 
 
 def wait_and_verify():
-    sample = input("等 GPU 终端显示“GPU 本地配置完成”后按回车验收。也可填写一个 /work 下的真实文件路径再回车 > ").strip()
+    sample = input("等 gpu_server 窗口显示“gpu_server 本地配置完成”后按回车验收。也可填写一个 /work 下的真实文件路径再回车 > ").strip()
     repeat_step(verify, sample)
 
 
@@ -618,15 +618,15 @@ def claude_session():
             repeat_step(install_client, public_key(key))
             wait_and_verify()
             return
-    data = receive("JUMP1", "台北跳板机")
+    data = receive("JUMP1", "jumper")
     relay_key = repeat_step(install_relay, data["relay_login"])
     become_user(user)
     client_key = repeat_step(install_client, data["entry_host"])
     outgoing = {"id": data["id"], "jump_host": data["jump_host"], "relay_host": relay_key,
                 "client_login": client_key, "address": data["address"], "port": data["port"]}
-    give("CLAUDE1", outgoing, "原先打开的 GPU 服务器")
+    give("CLAUDE1", outgoing, "gpu_server")
     wait_and_verify()
 
 
 if __name__ == "__main__":
-    start_wizard("台北 Claude 主机 · 请保留窗口至 GPU 验收完成", claude_wizard)
+    start_wizard("model_server · 请保留窗口至 GPU 验收完成", claude_wizard)
