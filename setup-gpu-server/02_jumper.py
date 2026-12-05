@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""台北跳板机 · GPU 调试转发。单文件，适用于 Ubuntu 24.04。"""
+"""jumper · GPU 调试转发。单文件，适用于 Ubuntu 24.04。"""
 import argparse
 import base64
 import contextlib
@@ -227,7 +227,7 @@ def transport_setup(user, key, target):
     hop = user == "dbg-hop"
     authdir = public_config_dir(SSH_DIR / "dbg-keys")
     other = "dbg-relay" if hop else "dbg-hop"
-    need(not (authdir / other).exists(), "本机已经配置了另一台台北服务器的角色，请切换到正确的主机。")
+    need(not (authdir / other).exists(), "本机已有 model_server 配置，请在 jumper 上运行本脚本。")
     auth = authdir / user
     line = 'restrict,port-forwarding,command="/usr/sbin/nologin",' + ('permitopen' if hop else 'permitlisten') + '="' + target + '" ' + key + "\n"
     agree_replacement(auth, line, "该专用账号的授权")
@@ -302,13 +302,13 @@ def parse_packet(line, stage, expected_id=None):
 
 
 def receive(stage, source, expected_id=None):
-    return ask(f"粘贴{source}显示的 {stage} 整行", validate=lambda line: parse_packet(line, stage, expected_id))
+    return ask(f"粘贴 {source} 显示的 {stage} 整行", validate=lambda line: parse_packet(line, stage, expected_id))
 
 
 def give(stage, data, destination):
     line = stage + " " + json.dumps(data, ensure_ascii=True, separators=(",", ":"))
     parse_packet(line, stage)
-    print(f"\n复制下面一整行，粘贴到{destination}正在等待的窗口。\n{line}\n", flush=True)
+    print(f"\n复制下面一整行，粘贴到 {destination} 的窗口。\n{line}\n", flush=True)
 
 
 def endpoint(value):
@@ -330,7 +330,7 @@ def start_wizard(title, run_wizard):
 def jump_wizard():
     root()
     with locked("/run/lock/dbg-hop-setup"):
-        data = receive("GPU1", "GPU 服务器")
+        data = receive("GPU1", "gpu_server")
         default = None
         old = original(SSH_DIR / "dbg-keys/dbg-hop") if (SSH_DIR / "dbg-keys").exists() else None
         if old:
@@ -338,20 +338,20 @@ def jump_wizard():
             if match:
                 default = match[1]
         while True:
-            address, number = ask("从跳板机访问台北 Claude 主机的内网 IP 或 DNS，可带 :端口", default, endpoint)
+            address, number = ask("从 jumper 访问 model_server 的内网 IP 或 DNS，可带 :端口", default, endpoint)
             default = f"{address}:{number}"
             try:
                 key = transport_setup("dbg-hop", data["hop_login"], default)
                 break
             except (SetupError, OSError, subprocess.SubprocessError) as exc:
-                print(f"跳板机配置未完成。{exc}", file=sys.stderr)
+                print(f"jumper 配置未完成。{exc}", file=sys.stderr)
                 if input("核对后回车重试，输入 q 结束 > ").strip().lower() == "q":
                     raise SetupError("已结束本次操作。") from None
         outgoing = {"id": machine_id(data), "relay_login": data["relay_login"], "entry_host": data["entry_host"],
                     "jump_host": key, "address": address, "port": number}
-        give("JUMP1", outgoing, "台北 Claude 服务器")
-        print("跳板机已配置完成，可以关闭这个窗口。")
+        give("JUMP1", outgoing, "model_server")
+        print("jumper 已配置完成，可以关闭这个窗口。")
 
 
 if __name__ == "__main__":
-    start_wizard("台北跳板机 · 从这里转发到台北 Claude 主机", jump_wizard)
+    start_wizard("jumper · 从这里转发到 model_server", jump_wizard)
