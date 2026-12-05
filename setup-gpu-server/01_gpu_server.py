@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""GPU 服务器 · 安装和管理 GPU 调试入口。单文件，适用于 Ubuntu 24.04。"""
+"""gpu_server · 安装和管理 GPU 调试入口。单文件，适用于 Ubuntu 24.04。"""
 import argparse
 import base64
 import contextlib
@@ -245,20 +245,20 @@ RestartSec=5
 WantedBy=multi-user.target
 '''
 
-UPLINK_TEMPLATE = r'''Host dbg-tpe-hop
-    HostName jump-ga.example.invalid
+UPLINK_TEMPLATE = r'''Host jumper
+    HostName {jump}
     User dbg-hop
-    Port 22
-    HostKeyAlias tpe-dbg-hop
+    Port {jump_port}
+    HostKeyAlias jumper
     IdentityFile /var/lib/dbg-uplink/.ssh/hop
 
-Host dbg-tpe-relay
-    HostName 10.0.0.20
+Host model_server
+    HostName {relay}
     User dbg-relay
-    Port 22
-    HostKeyAlias tpe-dbg-relay
-    IdentityFile /var/lib/dbg-uplink/.ssh/relay
-    ProxyJump dbg-tpe-hop
+    Port {relay_port}
+    HostKeyAlias model_server
+    IdentityFile {relay_key}
+    ProxyJump jumper
     RemoteForward 127.0.0.1:22022 127.0.0.1:22110
 
 Host *
@@ -280,13 +280,13 @@ Host *
 '''
 
 UPLINK_UNIT_CONTENT = r'''[Unit]
-Description=GPU reverse SSH tunnel via Taipei jump host
+Description=Reverse SSH tunnel from gpu_server through jumper to model_server
 After=network-online.target dbg-gpu-sshd.service
 Wants=network-online.target dbg-gpu-sshd.service
 
 [Service]
 User=dbg-uplink
-ExecStart=/usr/bin/ssh -NT -F /etc/dbg-uplink/ssh_config dbg-tpe-relay
+ExecStart=/usr/bin/ssh -NT -F /etc/dbg-uplink/ssh_config model_server
 Restart=always
 RestartSec=15
 
@@ -570,13 +570,13 @@ def parse_packet(line, stage, expected_id=None):
 
 
 def receive(stage, source, expected_id=None):
-    return ask(f"粘贴{source}显示的 {stage} 整行", validate=lambda line: parse_packet(line, stage, expected_id))
+    return ask(f"粘贴 {source} 显示的 {stage} 整行", validate=lambda line: parse_packet(line, stage, expected_id))
 
 
 def give(stage, data, destination):
     line = stage + " " + json.dumps(data, ensure_ascii=True, separators=(",", ":"))
     parse_packet(line, stage)
-    print(f"\n复制下面一整行，粘贴到{destination}正在等待的窗口。\n{line}\n", flush=True)
+    print(f"\n复制下面一整行，粘贴到 {destination} 的窗口。\n{line}\n", flush=True)
 
 
 def endpoint(value):
@@ -678,14 +678,45 @@ def trust_pair(alias, key):
     return alias + " " + key + "\n"
 
 
+def stored_host_keys(records):
+    """Read the two pinned keys in role order, including previously generated configs."""
+    error = "无法核对 jumper 和 model_server 的主机记录。请从菜单选择重新配对。"
+    pins = {}
+    for line in records.splitlines():
+        alias, space, key = line.partition(" ")
+        need(space and alias and alias not in pins, error)
+        pins[alias] = public_key(key)
+    need(len(pins) == 2, error)
+    if set(pins) == {"jumper", "model_server"}:
+        return pins["jumper"], pins["model_server"]
+
+    # Older releases wrote these three directives together. Map each alias by
+    # its service account so reordering known_hosts cannot swap the two keys.
+    config = original(UP / "ssh_config") or ""
+    roles = re.findall(r"(?m)^    User (dbg-hop|dbg-relay)\n    Port [0-9]+\n"
+                       r"    HostKeyAlias ([A-Za-z0-9._-]+)$", config)
+    aliases = dict(roles)
+    need(len(roles) == 2 and set(aliases) == {"dbg-hop", "dbg-relay"}
+         and set(aliases.values()) == set(pins), error)
+    return pins[aliases["dbg-hop"]], pins[aliases["dbg-relay"]]
+
+
+def approve_uplink_keys(jumper_key, model_key):
+    records = original(UP / "known_hosts")
+    if records is None:
+        return
+    try:
+        saved = stored_host_keys(records)
+    except SetupError:
+        saved = None
+    if saved != (jumper_key, model_key):
+        need(confirm("jumper 或 model_server 的主机公钥已变化或原记录无法核对。已核实并允许更换吗"),
+             "保留现有记录。")
+
+
 def tunnel_config(s, relay_key):
-    text = UPLINK_TEMPLATE
-    text = text.replace("    HostName jump-ga.example.invalid\n", "    HostName " + s["jump"] + "\n", 1)
-    relay_start = "\nHost dbg-tpe-relay\n    HostName 10.0.0.20\n"
-    text = text.replace(relay_start, "\nHost dbg-tpe-relay\n    HostName " + s["relay"] + "\n", 1)
-    text = text.replace("User dbg-hop\n    Port 22", "User dbg-hop\n    Port " + s["jump_port"])
-    text = text.replace("User dbg-relay\n    Port 22", "User dbg-relay\n    Port " + s["relay_port"])
-    return text.replace("/var/lib/dbg-uplink/.ssh/relay", str(relay_key))
+    return UPLINK_TEMPLATE.format(jump=s["jump"], jump_port=s["jump_port"],
+                                  relay=s["relay"], relay_port=s["relay_port"], relay_key=relay_key)
 
 
 def install_units():
@@ -794,7 +825,7 @@ def local_login_probe(authorized, login_pub, host_pub):
             result = run([*probe, "printf local-stdout; cat; printf local-stderr >&2; exit 7"],
                          data="-stdin", check=False)
             need((result.returncode, result.stdout, result.stderr) == (7, "local-stdout-stdin", "local-stderr"),
-                 "GPU 本机 SSH 验收未通过。请在本机核对 PAM/登录横幅、sshd、sudoers 或容器入口。\n" + result.stderr)
+                 "gpu_server 本机 SSH 验收未通过。请在本机核对 PAM/登录横幅、sshd、sudoers 或容器入口。\n" + result.stderr)
         finally:
             atomic(authfile, authorized)
     print("通过 · 本机真实 SSH 登录已验证命令、输入输出及退出码，临时本地授权已收回。")
@@ -819,13 +850,13 @@ def status():
     if len(pin) == 3:
         p = run([*DOCKER, "inspect", "--format", "{{.State.Status}}", pin[0]], check=False)
         print("登记容器状态", p.stdout.strip() or "无法读取")
-    print("这些是 GPU 管理日志，只在本机查看。")
+    print("这些是 gpu_server 管理日志，只在本机查看。")
 
 
 def pause():
     root()
     with locked(LOCK):
-        need(confirm("停用出站隧道并断开台北 GPU 会话吗"), "已取消。")
+        need(confirm("停用出站隧道并断开 model_server 上的 GPU 调试会话吗"), "已取消。")
         run(["systemctl", "disable", "--now", "--no-reload", UP_UNIT])
         print("出站隧道已停用。容器和项目文件保留。下次可在本脚本中选择使用上次授权启动。")
 
@@ -854,10 +885,10 @@ def publish_gpu(material, reply, s):
              "dbg-run 已获得额外的宿主机权限，请先核对 sudoers 或 Docker 套接字。")
     keys = [reply["jump_host"], reply["relay_host"], reply["client_login"]]
     need(keys[2] not in (hop_pub, relay_pub, host_pub, *keys[:2]),
-         "台北用户的调试公钥应独立于服务和主机密钥，请核对复制的配置行。")
-    trust = trust_pair("tpe-dbg-hop", keys[0]) + trust_pair("tpe-dbg-relay", keys[1])
+         "model_server 用户的调试公钥应独立于服务和主机密钥，请核对复制的配置行。")
+    trust = trust_pair("jumper", keys[0]) + trust_pair("model_server", keys[1])
     auth = "restrict " + keys[2] + "\n"
-    agree_replacement(UP / "known_hosts", trust, "台北两端的主机指纹")
+    approve_uplink_keys(keys[0], keys[1])
     agree_replacement(SITE / "authorized_keys", auth, "调试入口的授权公钥")
     if running(UP_UNIT):
         print("已有隧道正在提供服务。以下复核及重新发布会短暂断开该隧道，容器内文件保留。")
@@ -891,7 +922,7 @@ def publish_gpu(material, reply, s):
         sudoers = stage / "sudoers"
         atomic(sudoers, rule, 0o440)
         run(["visudo", "-cf", sudoers])
-    print("\n本机容器与位置线索检查已通过。即将开放已核对的台北调试入口。")
+    print("\n本机容器与位置线索检查已通过。即将向 model_server 开放调试入口。")
     ssh_conf = ENTRY_CONFIG
     old_sshd = original(SITE / "sshd_config")
     old_up = original(UP / "ssh_config")
@@ -910,7 +941,7 @@ def publish_gpu(material, reply, s):
     atomic(SITE / "authorized_keys", auth)  # Effective uid of sshd must be able to read this file.
     atomic(UP / "known_hosts", trust)
     atomic(UP / "ssh_config", tunnel)
-    run(["runuser", "-u", "dbg-uplink", "--", "ssh", "-G", "-F", UP / "ssh_config", "dbg-tpe-relay"])
+    run(["runuser", "-u", "dbg-uplink", "--", "ssh", "-G", "-F", UP / "ssh_config", "model_server"])
     atomic(PIN, f"{cid}\n{image}\n{s['gpu']}\n", 0o600)
     atomic(SAVED, json.dumps(s, ensure_ascii=False, indent=2) + "\n", 0o600)
     activate(SSH_UNIT, old_sshd != ssh_conf or SSH_UNIT in units_changed)
@@ -922,7 +953,7 @@ def gpu_settings(reply, previous):
     entry = previous.get("jump", "")
     if entry and previous.get("jump_port", "22") != "22":
         entry += ":" + previous["jump_port"]
-    jump, jump_port = ask("GPU 访问台北跳板机的 GA 地址，端口不是 22 时填 地址:端口", entry or None, endpoint)
+    jump, jump_port = ask("gpu_server 访问 jumper 的 GA 地址，端口不是 22 时填 地址:端口", entry or None, endpoint)
     s = dict(previous)
     s.update(jump=jump, jump_port=jump_port, relay=reply["address"], relay_port=reply["port"])
     s["work"] = ask("要挂到 /work 的现有项目目录（绝对路径）", s.get("work"), project_path)
@@ -955,19 +986,17 @@ def setup_gpu(saved=None, reuse=False):
         outgoing = {"hop_login": a, "relay_login": b, "entry_host": c}
         instance = machine_id(outgoing)
         if reuse:
-            trust = (original(UP / "known_hosts") or "").splitlines()
+            jumper_key, model_key = stored_host_keys(original(UP / "known_hosts") or "")
             auth = (original(SITE / "authorized_keys") or "").splitlines()
-            need(len(trust) == 2 and len(auth) == 1 and trust[0].startswith("tpe-dbg-hop ")
-                 and trust[1].startswith("tpe-dbg-relay ") and auth[0].startswith("restrict "),
+            need(len(auth) == 1 and auth[0].startswith("restrict "),
                  "缺少原有授权。请从菜单选择重新配对。")
             reply = {"address": host(saved["relay"]), "port": port(saved["relay_port"]),
-                     "jump_host": public_key(trust[0][len("tpe-dbg-hop "):]),
-                     "relay_host": public_key(trust[1][len("tpe-dbg-relay "):]),
+                     "jump_host": jumper_key, "relay_host": model_key,
                      "client_login": public_key(auth[0][len("restrict "):])}
         else:
-            give("GPU1", outgoing, "台北跳板机")
-            print("保留这个窗口。台北 Claude 服务器稍后会给你一行 CLAUDE1。", flush=True)
-            reply = receive("CLAUDE1", "台北 Claude 服务器", instance)
+            give("GPU1", outgoing, "jumper")
+            print("保留这个窗口。model_server 稍后会给你一行 CLAUDE1。", flush=True)
+            reply = receive("CLAUDE1", "model_server", instance)
         settings = dict(saved or {})
         while True:
             settings = gpu_settings(reply, settings)
@@ -979,10 +1008,10 @@ def setup_gpu(saved=None, reuse=False):
                 if answer == "q":
                     raise SetupError("已退出本次部署。") from None
                 continue
-            print("\nGPU 本地配置完成。回台北 Claude 终端按回车，验收实际连接和 GPU。", flush=True)
+            print("\ngpu_server 本地配置完成。回到 model_server 窗口按回车，验收实际连接和 GPU。", flush=True)
             while True:
                 try:
-                    answer = input("台北验收成功后回车结束。如需查看隧道状态输入 s，重新填写连接或容器参数输入 r > ").strip().lower()
+                    answer = input("model_server 验收成功后回车结束。如需查看隧道状态输入 s，重新填写连接或容器参数输入 r > ").strip().lower()
                 except (EOFError, KeyboardInterrupt):
                     return
                 if not answer or answer == "q":
@@ -1011,4 +1040,4 @@ def gpu_wizard():
 
 
 if __name__ == "__main__":
-    start_wizard("GPU 服务器 · 请保留窗口至部署完成", gpu_wizard)
+    start_wizard("gpu_server · 请保留窗口至部署完成", gpu_wizard)
