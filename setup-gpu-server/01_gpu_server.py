@@ -871,17 +871,57 @@ def mount_arg(work):
     return out.getvalue().rstrip("\n")
 
 
-def container_args(s, image, uid, signature):
-    return ["run", "-d", "--name", s["container"], "--label", LABEL + "=" + signature,
-            "--restart", "unless-stopped", "--pull=never", "--init", "--network", "none",
+def container_runtime_args(s, uid):
+    return ["--pull=never", "--init", "--network", "none",
             "--ipc=private", "--cgroupns=private", "--hostname", "gpu-work", "--dns", "127.0.0.1",
             "--dns-search", ".", "--gpus", "device=" + s["gpu"],
             "--env", "NVIDIA_DRIVER_CAPABILITIES=compute,utility", "--user", uid,
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
             "--cpus", s["cpus"], "--memory", s["mem"], "--memory-swap", s["mem"], "--pids-limit", s["pids"],
             "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=2g", "--shm-size", s["shm"],
-            "--env", "HOME=/tmp", "--workdir", "/work", "--mount", mount_arg(s["work"]),
+            "--env", "HOME=/tmp"]
+
+
+def container_args(s, image, uid, signature):
+    return ["run", "-d", "--name", s["container"], "--label", LABEL + "=" + signature,
+            "--restart", "unless-stopped", *container_runtime_args(s, uid),
+            "--workdir", "/work", "--mount", mount_arg(s["work"]),
             "--entrypoint", "/bin/sleep", image, "infinity"]
+
+
+def check_image_python(s, image, uid):
+    probe = """if ! command -v python3 >/dev/null 2>&1; then
+    echo '镜像默认 PATH 中找不到 python3。请选择带 Python 3.9+ 的项目镜像，或在构建镜像时安装 python3 并设置 PATH。' >&2
+    exit 1
+fi
+exec python3 -B -c '
+import sys
+if sys.version_info < (3, 9):
+    sys.exit("镜像中 Python 是 %s，需要 3.9 或更高版本。" % sys.version.split()[0])
+try:
+    import ctypes
+except (ImportError, OSError) as exc:
+    sys.exit("镜像中的 python3 无法导入 ctypes（%s）。" % exc)
+print("gpu-debug-python-ok")
+'
+"""
+    # Use the same UID, PATH and runtime options as the debug container, with no project bind mount.
+    with tempfile.TemporaryDirectory(dir=SITE) as tmp:
+        cidfile = Path(tmp) / "probe.cid"
+        try:
+            result = run([*DOCKER, "run", "--rm", "--cidfile", cidfile, *container_runtime_args(s, uid),
+                          "--workdir", "/", "--entrypoint", "/bin/sh", image, "-c", probe], check=False, timeout=60)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+            # Killing the Docker client can leave its container running.
+            cid = (original(cidfile) or "").strip()
+            if re.fullmatch(r"[0-9a-f]{64}", cid):
+                run([*DOCKER, "container", "rm", "--force", "--volumes", cid], check=False, timeout=15)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise SetupError("临时容器的 Python 预检超过 60 秒，请在本机核查 Docker 和所选镜像后重试。") from exc
+            raise
+    if result.returncode or "gpu-debug-python-ok" not in result.stdout.splitlines():
+        detail = result.stderr.strip() or result.stdout.strip() or f"退出码 {result.returncode}，未收到 Python 检查结果。"
+        raise SetupError(f"镜像 {image[7:19]} 的 Python 预检未通过。\n{detail}")
 
 
 def select_container(s, image, uid):
@@ -996,6 +1036,8 @@ def publish_gpu(material, reply, s):
     auth = "restrict " + keys[2] + "\n"
     approve_uplink_keys(keys[0], keys[1])
     agree_replacement(SITE / "authorized_keys", auth, "调试入口的授权公钥")
+    uid = f"{u.pw_uid}:{u.pw_gid}"
+    check_image_python(s, image, uid)
     if running(UP_UNIT):
         print("已有隧道正在提供服务。以下复核及重新发布会短暂断开该隧道，容器内文件保留。")
         need(confirm("现在暂停旧隧道并重新发布吗"), "可在维护窗口重试。")
@@ -1008,7 +1050,7 @@ def publish_gpu(material, reply, s):
         need(not sockets.strip(), "22110 已有监听。请核对它的用途后重试。")
     units_changed = install_units()
     prepare_debug_dir(s["work"], u)
-    cid = select_container(s, image, f"{u.pw_uid}:{u.pw_gid}")
+    cid = select_container(s, image, uid)
     gate = GATE_TEMPLATE
     need(gate.count(MARKER) == 1, "入口脚本模板不完整。")
     gate = gate.replace(MARKER, "PROJECT_DIRECTORY = " + repr(s["work"]))
@@ -1020,7 +1062,7 @@ def publish_gpu(material, reply, s):
         run(["/usr/bin/python3", "-I", "-c",
              "import runpy,sys; runpy.run_path(sys.argv[1])['checked_user'](*sys.argv[2:])",
              candidate, cid, image, s["gpu"]])
-        check = run([*DOCKER, "exec", "-i", "--user", f"{u.pw_uid}:{u.pw_gid}", "--workdir", "/work",
+        check = run([*DOCKER, "exec", "-i", "--user", uid, "--workdir", "/work",
                      cid, "python3", "-"], data=REMOTE_CHECK, timeout=120)
         print(check.stdout, end="")
         site_audit(cid, candidate, SSH_COMMAND)
