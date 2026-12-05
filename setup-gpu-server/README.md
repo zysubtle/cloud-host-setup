@@ -15,7 +15,7 @@
 
 - **三台服务器**使用 Ubuntu 24.04、Python 3、OpenSSH、systemd 和 sudo。`jumper` 和 `model_server` 的 SSH 服务需启用 Ed25519 主机密钥，并使用 Ubuntu 默认的 `UsePAM yes`。如已有 SSH 账号准入名单，请在 `jumper` 上允许 `dbg-hop`，在 `model_server` 上允许 `dbg-relay`。
 - **网络**需要两个目标地址。第一个是 `gpu_server` 可以访问的 `jumper` GA 地址，第二个是 `jumper` 可以访问的 `model_server` 内网地址。两端的 SSH TCP 端口默认均为 `22`。调试入口分别绑定在 `model_server` 的 `127.0.0.1:22022` 和 `gpu_server` 的 `127.0.0.1:22110`。
-- **`gpu_server`** 需要 NVIDIA 驱动、支持 `bind-recursive=disabled` 的 rootful Docker、NVIDIA Container Toolkit 和已下载的项目镜像。镜像需包含 `/bin/sh`、`/bin/sleep`、`cat`、`env` 和带 `ctypes` 的 Python 3.9+。容器离线运行，请将项目依赖装进镜像。用 `nvidia-smi -L` 查看设备，用 `sudo docker image ls` 查看本地镜像。
+- **`gpu_server`** 需要 NVIDIA 驱动、支持 `bind-recursive=disabled` 的 rootful Docker、NVIDIA Container Toolkit 和已下载的项目镜像。镜像需包含 `/bin/sh`、`/bin/sleep`、`cat` 和 `env`。容器里的普通用户必须能从默认 `PATH` 运行 `python3`（3.9 或更高版本）并导入 `ctypes`。容器离线运行，请将项目依赖装进镜像。用 `nvidia-smi -L` 查看设备，用 `sudo docker image ls` 查看本地镜像。
 
 ## 首次安装
 
@@ -74,3 +74,28 @@ claude
 | `/work/debug` 写入失败，或真实文件无法读取 | 在 `gpu_server` 检查项目目录和 `dbg-run` 的读写权限，修正后在原窗口重试。 |
 | 暂停、恢复或查看状态 | 在 `gpu_server` 重新运行同一脚本。选 `5` 暂停隧道，选 `2` 用上次授权启动，选 `3` 查看状态，选 `4` 复查位置线索。 |
 | 重新验收或解锁调试密钥 | 在 `model_server` 重新运行同一脚本，选择原普通用户，再选 `2`。 |
+
+### 镜像中找不到 python3
+
+出现 `exec: "python3": executable file not found in $PATH` 时，安装脚本已经在宿主机上运行。报错的是所选镜像里的 Python。新版会在暂停现有隧道、创建正式调试容器前，用一个临时容器检查解释器版本和 `ctypes`。临时容器使用调试账号，检查时不挂载项目目录。
+
+1. 保留 `gpu_server` 的安装窗口。在「处理后回车重试」按回车，沿用已有地址和项目目录，重新选择带 Python 的项目镜像。如果在另一个终端刚准备好镜像，可在镜像菜单输入 `r` 刷新。本轮会复用已经粘贴的 `CLAUDE1`。
+2. 如果旧版已经用原镜像启动了容器，在「需要修改上述容器名或资源配置吗」输入 `y`，另取一个未使用的容器名，例如 `dbg-gpu-debug-py`。继续选用原来的项目目录即可保留 `/work` 里的代码和数据。
+
+**只有基础镜像时。** 如果原项目镜像基于 Ubuntu 22.04 或 24.04，且构建机能访问 APT 软件源，可在另一个终端执行以下命令。输入原项目镜像的实际名称和标签，构建出的新镜像会继承它的文件和依赖。
+
+```bash
+read -r -p '原 Ubuntu 项目镜像的名称和标签 > ' base_image
+sudo docker build --pull=false --build-arg "BASE_IMAGE=${base_image:?请填写原项目镜像名}" -t gpu-project:py3 - <<'DOCKERFILE'
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE}
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends python3 \
+    && python3 -c 'import ctypes, sys; sys.exit(sys.version_info < (3, 9))' \
+    && rm -rf /var/lib/apt/lists/*
+DOCKERFILE
+```
+
+构建成功后，在镜像菜单选 `gpu-project:py3`。如果 Python 已经装在镜像的 Conda 环境里，也可以在原项目的 Dockerfile 中用 `ENV PATH` 加入实际环境的 `bin` 目录，使调试账号能直接运行 `python3`。
+
+**离线导入。** 可以在能访问软件源、目标架构与 `gpu_server` 一致的机器上构建，再用 `docker save -o gpu-project-py3.tar gpu-project:py3` 导出。将文件传到 `gpu_server` 后执行 `sudo docker load -i gpu-project-py3.tar`，回到原窗口重试。
