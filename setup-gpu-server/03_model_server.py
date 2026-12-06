@@ -90,6 +90,57 @@ except OSError as exc:
     raise SystemExit("CUDA 驱动库加载失败，请检查 NVIDIA Container Toolkit 和容器镜像。") from exc
 '''
 
+
+GUIDE_TOOLS = ("python3", "nvidia-smi", "ps", "timeout", "nohup", "tar", "grep", "sed", "git")
+# Written for the debug user after a verified connection; @@TOOLS@@ is filled in from the actual image.
+GUIDE_TEMPLATE = r'''# 在 gpu_server 的容器中调试
+
+项目代码、真实数据和 GPU 都在 gpu_server 上，本机没有副本。所有操作都通过 `ssh gpu-debug '命令'` 在一个隔离容器里完成。
+
+## 环境
+
+- 命令默认在 `/work`（gpu_server 挂载进来的目录）下以普通用户执行，返回标准输出、标准错误和退出码。项目说明写了具体子目录时，先 `cd` 到那里。
+- 本机的 Read、Edit、Grep 等文件工具看不到容器里的文件，读、搜、改、运行都用 `ssh gpu-debug`。
+- 容器没有网络，不能 `pip install` 或下载文件，只能用镜像里已有的依赖。缺依赖时停下来告诉我。
+- @@TOOLS@@
+- 没有终端，交互式程序无法使用。只分配了一张 GPU。
+- 调试只需要 `/work` 下的内容，不要探查 gpu_server 的主机名、地址或所在位置。
+
+## 改动规则
+
+- 调试产生的文件（脚本、补丁、修改后的副本、日志、结果）都放在 `/work/debug`；项目说明指定了子目录时，放到对应的子目录。
+- 不要删除、移动或覆盖 `/work` 下的原有文件。确实需要改原文件时，先征得我同意，把原文件复制到 `/work/debug` 备份，改完用 `diff -u` 展示差异。
+
+## 写法
+
+- 每次 ssh 约有 1 秒固定开销，多步操作用 `&&` 合成一条，例如 `ssh gpu-debug 'ls && python3 --version'`。
+- 远端命令整体用单引号括起来，里面需要引号时用双引号，例如 `ssh gpu-debug 'sed -n "1,120p" src/train.py'`、`ssh gpu-debug 'grep -rn "关键词" src'`。
+- 写文件、运行多行 Python 时通过标准输入传内容，不要把长内容塞进引号：
+
+  ```bash
+  ssh gpu-debug 'cat > /work/debug/check.py' <<'EOF'
+  print("hello")
+  EOF
+  ssh gpu-debug 'python3 -' <<'EOF'
+  import sys; print(sys.version)
+  EOF
+  ```
+
+- 修改已有文件时，用 `python3 -` 读入文件做精确的字符串替换，并确认被替换的内容只出现一次。
+
+## 运行时间长的任务
+
+- 前台命令一律用 `timeout` 包住，例如 `ssh gpu-debug 'timeout 10m python3 train.py'`。
+- 超过几分钟的任务放到后台，输出写日志，再分次查看：
+
+  ```bash
+  ssh gpu-debug 'nohup timeout 6h python3 train.py > /work/debug/train.log 2>&1 < /dev/null & echo 已启动'
+  ssh gpu-debug 'tail -n 50 /work/debug/train.log; nvidia-smi'
+  ```
+
+- SSH 断开不会结束容器里的进程。任务完成后用 `ssh gpu-debug 'ps -eo pid,etime,args'` 检查残留，用 `kill` 结束不再需要的进程。
+'''
+
 class SetupError(Exception):
     pass
 
@@ -323,6 +374,27 @@ def effective(cmd):
     return {k: v for k, v in (line.split(" ", 1) for line in run(cmd).stdout.splitlines() if " " in line)}
 
 
+def admission_gate(user, hop, dump):
+    """Stop before any change when an AllowUsers or AllowGroups list would refuse the dedicated account."""
+    # The account's only group carries its name. Only the name part of a pattern is checked; the source is the admin's call.
+    def admits(patterns):
+        return any(re.fullmatch(re.escape(p.split("@", 1)[0]).replace(r"\*", ".*").replace(r"\?", "."), user)
+                   for p in patterns)
+    needed = []
+    for keyword, line in (("allowusers", "AllowUsers " + (user if hop else user + "@<jumper 的内网地址>")),
+                          ("allowgroups", "AllowGroups " + user)):
+        patterns = [entry.split(" ", 1)[1] for entry in dump if entry.startswith(keyword + " ")]
+        if patterns and not admits(patterns):
+            needed.append(line)
+    if not needed:
+        return
+    hint = ("经 GA 转发进来的来源地址不固定。这个账号只能用配对公钥登录、只能转发到 model_server，可以不限地址。" if hop
+            else "地址填 jumper 连接本机时的来源地址，通常是 jumper 的内网地址，可在本机 sshd 日志中查到。")
+    raise SetupError(f"本机 sshd 的准入名单没有放行 {user}，隧道登录会被拒绝。请在 "
+                     "/etc/ssh/sshd_config.d/10-gpu-debug-allow.conf 中写入：\n    " + "\n    ".join(needed) +
+                     f"\n{hint}\n然后执行 sudo sshd -t && sudo systemctl try-reload-or-restart ssh，再重试。")
+
+
 def transport_setup(user, key, target):
     cfg = SSH_DIR / "sshd_config"
     directory("/run/sshd")
@@ -341,7 +413,10 @@ def transport_setup(user, key, target):
         test.write(proposed)
         test.flush()
         run([SSHD, "-t", "-f", test.name])
-        eff = effective([SSHD, "-T", "-f", test.name, "-C", f"user={user},host=localhost,addr=127.0.0.1"])
+        query = [SSHD, "-T", "-f", test.name, "-C", f"user={user},host=localhost,addr=127.0.0.1"]
+        eff = effective(query)
+        # effective() keeps one value per keyword, but an admission list prints one line per entry.
+        dump = run(query).stdout.splitlines()
     expected = {"maxsessions":"0", "allowtcpforwarding":"local" if hop else "remote", "disableforwarding":"no",
                 "permitopen":target if hop else "none", "permitlisten":"none" if hop else target, "gatewayports":"no",
                 "authorizedkeysfile":"/etc/ssh/dbg-keys/%u", "authenticationmethods":"publickey",
@@ -350,6 +425,7 @@ def transport_setup(user, key, target):
         need(eff.get(field) == value, f"现有 sshd 规则覆盖 {field}，请先检查。原 sshd 配置仍保留。")
     need(eff.get("usepam") == "yes",
          "本安装使用密码已锁定的服务账号，需要 Ubuntu 默认的 UsePAM yes。请管理员核对现有认证策略。")
+    admission_gate(user, hop, dump)
     if any(k in eff for k in ("allowusers", "allowgroups", "denyusers", "denygroups")):
         print(f"本机 sshd 配置了账号准入名单。请在既有规则中核对 {user} 及实际上一跳来源的登录资格。")
     if eff.get("clientaliveinterval") != "30":
@@ -619,15 +695,74 @@ def install_relay(key):
     return transport_setup("dbg-relay", key, f"127.0.0.1:{TCP_RELAY}")
 
 
+def write_agent_guide():
+    """Leave a Claude Code guide in the debug user's home. A file already there belongs to the user."""
+    path = Path.home() / "gpu-work" / "CLAUDE.md"
+    probe = "for c in " + " ".join(GUIDE_TOOLS) + "; do command -v $c >/dev/null && echo $c; done; exit 0"
+    p = run(["ssh", "-T", "gpu-debug", probe], check=False)
+    have = [t for t in GUIDE_TOOLS if t in p.stdout.split()] if p.returncode == 0 else []
+    if have:
+        lack = [t for t in GUIDE_TOOLS if t not in have]
+        tools = "容器里有 " + "、".join(have) + ("，没有 " + "、".join(lack) if lack else "") + "。"
+    else:
+        tools = "容器里有哪些工具以镜像为准，先用 `command -v` 确认。"
+    text = GUIDE_TEMPLATE.replace("@@TOOLS@@", tools)
+    old = original(path)
+    if old == text:
+        return
+    # A file that differs from the template only in the tool line was written for an earlier image: refresh it.
+    head, _, tail = GUIDE_TEMPLATE.partition("@@TOOLS@@")
+    stale = (old is not None and len(old) >= len(head) + len(tail) and old.startswith(head) and old.endswith(tail)
+             and "\n" not in old[len(head):len(old) - len(tail)])
+    if old is not None and not stale:
+        if f"- {tools}\n" not in old:
+            print(f"{path} 有你自己的改动，未覆盖。其中的工具列表请按当前镜像改为：{tools}")
+        return
+    atomic(directory(path.parent, 0o700) / path.name, text, 0o600)
+    if stale:
+        print(f"已按当前镜像更新 {path} 中的工具列表。")
+    else:
+        print(f"已写好 Claude Code 的调试说明 {path}。在本机执行 cd ~/gpu-work && claude 即可开始。")
+
+
 def wait_and_verify():
     sample = input("等 gpu_server 窗口显示“gpu_server 本地配置完成”后按回车验收。也可填写一个 /work 下的真实文件路径再回车 > ").strip()
     repeat_step(verify, sample)
+    try:
+        write_agent_guide()
+    except (SetupError, OSError, subprocess.SubprocessError) as exc:
+        print(f"未能写入 Claude Code 的调试说明：{exc}")
 
 
 def model_server_wizard():
     root()
     with locked("/run/lock/dbg-relay-setup"):
         model_server_session()
+
+
+def local_ipv4():
+    try:
+        out = run(["ip", "-4", "-o", "addr", "show"], check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    return set(re.findall(r"\binet (\d+(?:\.\d+){3})/", out)) - {"127.0.0.1"}
+
+
+def check_relay_address(address):
+    # jumper forwards the tunnel to this address. A wrong one surfaces only as a timeout on gpu_server.
+    try:
+        targets = {info[4][0] for info in socket.getaddrinfo(address, None, socket.AF_INET)}
+    except OSError:
+        print(f"本机无法解析 {address}，跳过本机地址核对。")
+        return
+    local = local_ipv4()
+    if not local or targets & local:
+        return
+    print(f"\njumper 填写的 model_server 地址 {address} 不是本机地址（本机 IPv4：{'、'.join(sorted(local))}）。"
+          "jumper 会把隧道转发到这个地址，填错时隧道连不上，gpu_server 只会报连接超时。")
+    need(confirm("jumper 确实通过这个地址（例如 NAT 映射）访问本机吗"),
+         "请在 jumper 上重新运行 02_jumper.py（有菜单时选 1），粘贴原来的 GPU1 并填写本机地址；"
+         "再重新运行本脚本，粘贴新的 JUMP1。")
 
 
 def model_server_session():
@@ -650,6 +785,7 @@ def model_server_session():
             wait_and_verify()
             return
     data = receive("JUMP1", "jumper")
+    check_relay_address(data["address"])
     relay_key = repeat_step(install_relay, data["relay_login"])
     become_user(user)
     client_key = repeat_step(install_client, data["entry_host"])
