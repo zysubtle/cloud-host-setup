@@ -226,6 +226,27 @@ def effective(cmd):
     return {k: v for k, v in (line.split(" ", 1) for line in run(cmd).stdout.splitlines() if " " in line)}
 
 
+def admission_gate(user, hop, dump):
+    """Stop before any change when an AllowUsers or AllowGroups list would refuse the dedicated account."""
+    # The account's only group carries its name. Only the name part of a pattern is checked; the source is the admin's call.
+    def admits(patterns):
+        return any(re.fullmatch(re.escape(p.split("@", 1)[0]).replace(r"\*", ".*").replace(r"\?", "."), user)
+                   for p in patterns)
+    needed = []
+    for keyword, line in (("allowusers", "AllowUsers " + (user if hop else user + "@<jumper 的内网地址>")),
+                          ("allowgroups", "AllowGroups " + user)):
+        patterns = [entry.split(" ", 1)[1] for entry in dump if entry.startswith(keyword + " ")]
+        if patterns and not admits(patterns):
+            needed.append(line)
+    if not needed:
+        return
+    hint = ("经 GA 转发进来的来源地址不固定。这个账号只能用配对公钥登录、只能转发到 model_server，可以不限地址。" if hop
+            else "地址填 jumper 连接本机时的来源地址，通常是 jumper 的内网地址，可在本机 sshd 日志中查到。")
+    raise SetupError(f"本机 sshd 的准入名单没有放行 {user}，隧道登录会被拒绝。请在 "
+                     "/etc/ssh/sshd_config.d/10-gpu-debug-allow.conf 中写入：\n    " + "\n    ".join(needed) +
+                     f"\n{hint}\n然后执行 sudo sshd -t && sudo systemctl try-reload-or-restart ssh，再重试。")
+
+
 def transport_setup(user, key, target):
     cfg = SSH_DIR / "sshd_config"
     directory("/run/sshd")
@@ -244,7 +265,10 @@ def transport_setup(user, key, target):
         test.write(proposed)
         test.flush()
         run([SSHD, "-t", "-f", test.name])
-        eff = effective([SSHD, "-T", "-f", test.name, "-C", f"user={user},host=localhost,addr=127.0.0.1"])
+        query = [SSHD, "-T", "-f", test.name, "-C", f"user={user},host=localhost,addr=127.0.0.1"]
+        eff = effective(query)
+        # effective() keeps one value per keyword, but an admission list prints one line per entry.
+        dump = run(query).stdout.splitlines()
     expected = {"maxsessions":"0", "allowtcpforwarding":"local" if hop else "remote", "disableforwarding":"no",
                 "permitopen":target if hop else "none", "permitlisten":"none" if hop else target, "gatewayports":"no",
                 "authorizedkeysfile":"/etc/ssh/dbg-keys/%u", "authenticationmethods":"publickey",
@@ -253,6 +277,7 @@ def transport_setup(user, key, target):
         need(eff.get(field) == value, f"现有 sshd 规则覆盖 {field}，请先检查。原 sshd 配置仍保留。")
     need(eff.get("usepam") == "yes",
          "本安装使用密码已锁定的服务账号，需要 Ubuntu 默认的 UsePAM yes。请管理员核对现有认证策略。")
+    admission_gate(user, hop, dump)
     if any(k in eff for k in ("allowusers", "allowgroups", "denyusers", "denygroups")):
         print(f"本机 sshd 配置了账号准入名单。请在既有规则中核对 {user} 及实际上一跳来源的登录资格。")
     if eff.get("clientaliveinterval") != "30":
