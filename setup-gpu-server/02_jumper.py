@@ -73,8 +73,11 @@ def host(value):
         return str(addr)
     except ValueError:
         pass
+    labels = value.split(".")
     need(len(value) <= 253 and all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", s)
-                                  for s in value.split(".")), "请输入 IPv4 或普通 DNS 名称。")
+                                  for s in labels), "请输入 IPv4 或普通 DNS 名称。")
+    # A numeric last label is a mistyped IPv4 address, which the resolver would still accept.
+    need(not labels[-1].isdigit(), "这个地址像是不完整或超出范围的 IPv4，请检查后重填。")
     return value.lower()
 
 
@@ -214,6 +217,8 @@ def transport_match(user, target):
         f"    PermitOpen {target if hop else 'none'}", f"    PermitListen {'none' if hop else target}",
         "    GatewayPorts no", "    AllowStreamLocalForwarding no", "    AllowAgentForwarding no",
         "    X11Forwarding no", "    PermitTunnel no", "    PermitTTY no", "    PermitUserRC no",
+        # Close a session whose peer vanished without a FIN, so a reconnecting tunnel can take over its port.
+        "    ClientAliveInterval 30", "    ClientAliveCountMax 3",
     ]) + "\n"
 
 
@@ -250,6 +255,8 @@ def transport_setup(user, key, target):
          "本安装使用密码已锁定的服务账号，需要 Ubuntu 默认的 UsePAM yes。请管理员核对现有认证策略。")
     if any(k in eff for k in ("allowusers", "allowgroups", "denyusers", "denygroups")):
         print(f"本机 sshd 配置了账号准入名单。请在既有规则中核对 {user} 及实际上一跳来源的登录资格。")
+    if eff.get("clientaliveinterval") != "30":
+        print("提示：现有 sshd 规则覆盖了 ClientAliveInterval。网络中断后，隧道可能要等较久才能自动恢复。")
     mode = stat.S_IMODE(cfg.stat().st_mode)
     if old != proposed:
         # Never overwrite the first pre-install backup; retain the immediate original for rollback in memory.
@@ -257,11 +264,12 @@ def transport_setup(user, key, target):
         if not backup.exists():
             atomic(backup, old, 0o600)
         atomic(cfg, proposed, mode)
+        # With socket activation the service may not be running yet; it then reads the new file when it starts.
         try:
-            run(["systemctl", "reload", "ssh.service"])
+            run(["systemctl", "try-reload-or-restart", "ssh.service"])
         except BaseException:
             atomic(cfg, old, mode)
-            run(["systemctl", "reload", "ssh.service"], check=False)
+            run(["systemctl", "try-reload-or-restart", "ssh.service"], check=False)
             raise
     atomic(auth, line)
     run(["runuser", "-u", user, "--", "test", "-r", auth])
@@ -272,6 +280,22 @@ def transport_setup(user, key, target):
             if pub.is_file() and pub.read_text().startswith("ssh-ed25519 "):
                 return public_key(pub.read_text())
     raise SetupError("该 sshd 没有找到启用的 Ed25519 主机公钥。请管理员检查 HostKey，再运行本步骤。")
+
+
+def existing_grant(user, option):
+    """Return the target and key of an earlier install, or None when there is nothing to reuse."""
+    path = SSH_DIR / "dbg-keys" / user
+    if not path.parent.is_dir() or not path.is_file():
+        return None
+    text = original(path).strip()
+    target = re.search(option + r'="([^"]+)"', text)
+    key = re.search(r"ssh-ed25519 [A-Za-z0-9+/]+=*", text)
+    if "\n" in text or target is None or key is None:
+        return None
+    try:
+        return target[1], public_key(key[0])
+    except SetupError:
+        return None
 
 
 def machine_id(gpu):
@@ -327,9 +351,23 @@ def start_wizard(title, run_wizard):
         print(f"\n操作已停止。{exc or '输入结束。'}", file=sys.stderr)
         sys.exit(1)
 
+
+def menu_choice(value, choices):
+    need(len(value) == 1 and value in choices, "请输入菜单中的一个数字。")
+    return value
+
+
 def jump_wizard():
     root()
     with locked("/run/lock/dbg-hop-setup"):
+        grant = existing_grant("dbg-hop", "permitopen")
+        if grant:
+            print("检测到已有配置。1 重新配对（粘贴 GPU1）　2 沿用已有授权，只按当前版本更新本机 sshd 规则")
+            if ask("选择操作", "1", lambda v: menu_choice(v, "12")) == "2":
+                address, number = endpoint(grant[0])
+                transport_setup("dbg-hop", grant[1], f"{address}:{number}")
+                print("jumper 的 sshd 规则已更新，授权公钥和转发目标保持不变。可以关闭这个窗口。")
+                return
         data = receive("GPU1", "gpu_server")
         default = None
         old = original(SSH_DIR / "dbg-keys/dbg-hop") if (SSH_DIR / "dbg-keys").exists() else None
