@@ -20,7 +20,7 @@ from pathlib import Path
 PACKET_FIELDS = {
     "GPU1":   ("hop_login", "relay_login", "entry_host"),
     "JUMP1":  ("id", "relay_login", "entry_host", "jump_host", "address", "port"),
-    "CLAUDE1": ("id", "jump_host", "relay_host", "client_login", "address", "port"),
+    "MODEL_SERVER1": ("id", "jump_host", "relay_host", "client_login", "address", "port"),
 }
 
 SSH_DIR = Path("/etc/ssh")
