@@ -24,7 +24,7 @@ from pathlib import Path
 PACKET_FIELDS = {
     "GPU1":   ("hop_login", "relay_login", "entry_host"),
     "JUMP1":  ("id", "relay_login", "entry_host", "jump_host", "address", "port"),
-    "CLAUDE1": ("id", "jump_host", "relay_host", "client_login", "address", "port"),
+    "MODEL_SERVER1": ("id", "jump_host", "relay_host", "client_login", "address", "port"),
 }
 
 SSHD = "/usr/sbin/sshd"
@@ -1145,8 +1145,8 @@ def setup_gpu(saved=None, reuse=False):
                      "client_login": public_key(auth[0][len("restrict "):])}
         else:
             give("GPU1", outgoing, "jumper")
-            print("保留这个窗口。model_server 稍后会给你一行 CLAUDE1。", flush=True)
-            reply = receive("CLAUDE1", "model_server", instance)
+            print("保留这个窗口。model_server 稍后会给你一行 MODEL_SERVER1。", flush=True)
+            reply = receive("MODEL_SERVER1", "model_server", instance)
         settings = dict(saved or {})
         while True:
             settings = gpu_settings(reply, settings)
