@@ -302,23 +302,43 @@ cid=$1
 gate=$2
 IFS= read -rs -p '仅在此机输入要排查的机房地名、拼音、内部简称或网段前缀，用 | 分隔（不回显） > ' terms
 printf '\n'
+# Accept the full-width bar (U+FF5C) and space (U+3000) that Chinese input methods produce.
+terms=${terms//｜/|}
+terms=${terms//　/ }
 IFS='|' read -ra words <<< "$terms"
-patterns=()
+loose=()
+short=()
 for word in "${words[@]}"; do
-    if [[ -n "$word" ]]; then patterns+=(-e "$word"); fi
+    word=${word#"${word%%[![:space:]]*}"}
+    word=${word%"${word##*[![:space:]]}"}
+    if [[ -z "$word" ]]; then
+        continue
+    fi
+    # A code of up to three ASCII letters or digits (sh, bj, us) has to stand as its own token, optionally
+    # followed by digits (sh01, sh-dc1). As a plain substring it would hit /dev/shm or /usr on every host.
+    if (( ${#word} <= 3 )) && [[ $word != *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]* ]]; then
+        short+=(-e "(^|[^0-9A-Za-z])${word}([^A-Za-z]|\$)")
+    else
+        loose+=(-e "$word")
+    fi
 done
-(( ${#patterns[@]} )) || { echo '请输入至少一个本地核查词。'; exit 2; }
+(( ${#loose[@]} + ${#short[@]} )) || { echo '请输入至少一个本地核查词。'; exit 2; }
 uid=$(id -u dbg-run)
 gid=$(id -g dbg-run)
 inside=(/usr/bin/docker --host unix:///var/run/docker.sock exec --user "$uid:$gid" --workdir /work "$cid")
 matched=0
 incomplete=0
+has_term() {
+    if (( ${#loose[@]} )) && grep -Fiq "${loose[@]}" <<< "$1"; then return 0; fi
+    if (( ${#short[@]} )) && LC_ALL=C grep -Eiq "${short[@]}" <<< "$1"; then return 0; fi
+    return 1
+}
 check_text() {
     local label=$1 value ok=1
     shift
     value=$("$@" 2>/dev/null) || ok=0
     if (( ! ok )); then incomplete=1; fi
-    if [[ -n "$value" ]] && grep -Fiq "${patterns[@]}" <<< "$value"; then
+    if [[ -n "$value" ]] && has_term "$value"; then
         matched=1
         printf '命中 · %s\n' "$label"
     elif (( ! ok )); then
@@ -327,8 +347,8 @@ check_text() {
         printf '未命中 · %s\n' "$label"
     fi
 }
-check_text 入口脚本 cat -- "$gate"
-check_text 命令包装器 printf '%s\n' "$3"
+# The rest of the entry script and the command wrapper are fixed text; only the project path comes from this host.
+check_text 入口脚本中的项目路径 grep -m1 -- '^PROJECT_DIRECTORY = ' "$gate"
 check_text 容器环境 "${inside[@]}" env
 check_text 容器名和解析配置 "${inside[@]}" cat /etc/hostname /etc/hosts /etc/resolv.conf
 check_text 内核参数和版本 "${inside[@]}" cat /proc/cmdline /proc/version
@@ -345,7 +365,10 @@ for name in ("/sys/class/dmi/id/product_name", "/sys/class/dmi/id/product_versio
 for p in Path("/sys/class/infiniband").glob("*/node_desc"):
     try: print(p.read_text(errors="replace"))
     except PermissionError: pass'
-unset terms words patterns
+if (( matched )); then
+    echo '命中只显示类别，不显示内容。请处理后重试；若命中的是与位置无关的通用内容，请改用更具体的核查词。'
+fi
+unset terms words loose short
 exit "$((matched + 2 * incomplete))"
 '''
 
@@ -393,8 +416,11 @@ def host(value):
         return str(addr)
     except ValueError:
         pass
+    labels = value.split(".")
     need(len(value) <= 253 and all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", s)
-                                  for s in value.split(".")), "请输入 IPv4 或普通 DNS 名称。")
+                                  for s in labels), "请输入 IPv4 或普通 DNS 名称。")
+    # A numeric last label is a mistyped IPv4 address, which the resolver would still accept.
+    need(not labels[-1].isdigit(), "这个地址像是不完整或超出范围的 IPv4，请检查后重填。")
     return value.lower()
 
 
@@ -982,7 +1008,7 @@ def audit():
     with locked(LOCK):
         pin = (original(PIN) or "").splitlines()
         need(len(pin) == 3, "尚无已登记容器，请先安装。")
-        site_audit(pin[0], GATE, WRAPPER.read_text())
+        site_audit(pin[0], GATE)
         print("本次核查词在所查字段中未命中。")
 
 
@@ -1065,7 +1091,7 @@ def publish_gpu(material, reply, s):
         check = run([*DOCKER, "exec", "-i", "--user", uid, "--workdir", "/work",
                      cid, "python3", "-"], data=REMOTE_CHECK, timeout=120)
         print(check.stdout, end="")
-        site_audit(cid, candidate, SSH_COMMAND)
+        site_audit(cid, candidate)
         rule = f"{u.pw_name} ALL=(root) NOPASSWD: NOSETENV: {GATE}\n"
         sudoers = stage / "sudoers"
         atomic(sudoers, rule, 0o440)
@@ -1095,6 +1121,7 @@ def publish_gpu(material, reply, s):
     activate(SSH_UNIT, old_sshd != ssh_conf or SSH_UNIT in units_changed)
     local_login_probe(auth, hop_pub, host_pub)
     activate(UP_UNIT, old_up != tunnel or old_trust != trust or UP_UNIT in units_changed)
+    report_leftovers(cid)
 
 
 def gpu_settings(reply, previous):
@@ -1122,9 +1149,19 @@ def gpu_settings(reply, previous):
     return s
 
 
-def site_audit(cid, gate, wrapper_text):
-    result = subprocess.run(["/bin/bash", "-c", AUDIT_SHELL, "gpu-local-audit", cid, gate, wrapper_text])
+def site_audit(cid, gate):
+    result = subprocess.run(["/bin/bash", "-c", AUDIT_SHELL, "gpu-local-audit", cid, gate])
     need(result.returncode == 0, "位置核查命中或有字段读取失败。请在本机核对相应类别。")
+
+
+def report_leftovers(cid):
+    # Containers from earlier settings keep running under --restart unless-stopped; the gate no longer uses them.
+    p = run([*DOCKER, "container", "ls", "-a", "--no-trunc", "--filter", "label=" + LABEL,
+             "--format", "{{.ID}} {{.Names}}"], check=False)
+    names = [row.split(" ", 1)[1] for row in p.stdout.splitlines() if " " in row and row.split(" ", 1)[0] != cid]
+    if names:
+        print("提示：本脚本之前创建的容器仍然存在，它们已不再接受调试命令：" + "、".join(names))
+        print("确认不再需要后，可在本机执行：sudo docker rm -f " + " ".join(names))
 
 
 def setup_gpu(saved=None, reuse=False):
