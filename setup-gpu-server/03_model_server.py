@@ -142,6 +142,11 @@ GUIDE_TEMPLATE = r'''# 在 gpu_server 的容器中调试
 - SSH 断开不会结束容器里的进程。任务完成后用 `ssh gpu-debug 'ps -eo pid,etime,args'` 检查自己启动的进程是否还在，按记下的进程号结束，例如 `ssh gpu-debug 'kill $(cat /work/debug/train.pid)'`。
 - 容器里可能有其他项目的进程。只结束自己启动并记下进程号的进程，不认识的进程不要动。显存或内存不够时，先用 `nvidia-smi` 和 `ps` 查看占用，告诉我，不要自行结束别的任务。
 
+## 连接中断
+
+- `ssh gpu-debug` 连不上（`Connection refused`、`Connection closed`、`banner exchange` 超时等）时，隧道一般几分钟内会自动恢复：隔 1 分钟再试，超过 5 分钟仍连不上就停下来告诉我。不要自己处理连接，也不要在本机用 `sudo` 或打听 gpu_server 的情况。
+- 断线时正在前台运行的命令，恢复后先用 `ps` 和日志确认它是否还在运行，不要直接重跑。
+
 ## 下载数据和补依赖
 
 容器本身不联网。1 GB 以内的文件在本机下载后传进去，联网的是本机，gpu_server 的出口地址不会暴露。更大的文件交给管理员在 gpu_server 上下载，你只提交清单。

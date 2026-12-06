@@ -67,7 +67,7 @@ ssh gpu-debug 'pwd'     # 预期输出 /work
 
 **用 Claude Code 调试。**
 
-- 验收通过后，脚本会为调试用户生成 `~/gpu-work/CLAUDE.md`。内容包括容器环境、镜像里实际可用的工具、“改动只放 `/work/debug`”的规则，写文件、跑长任务的写法，下载数据、补 Python 依赖的方法和规则，以及多个项目共用容器时的规则。文件已存在时不会覆盖你的改动；没改过的文件会在镜像变化后更新工具列表。
+- 验收通过后，脚本会为调试用户生成 `~/gpu-work/CLAUDE.md`。内容包括容器环境、镜像里实际可用的工具、“改动只放 `/work/debug`”的规则，写文件、跑长任务的写法，下载数据、补 Python 依赖的方法和规则，多个项目共用容器时的规则，以及连接中断时的做法。文件已存在时不会覆盖你的改动；没改过的文件会在镜像变化后更新工具列表。
 - 在 `model_server` 上执行 `cd ~/gpu-work && claude` 即可开始。
 - Claude Code 执行 `ssh gpu-debug` 时默认逐条请你确认。在确认弹窗中选择“不再询问”只对当前目录生效。要让所有项目都免确认，在用户级的 `~/.claude/settings.json` 的 `permissions.allow` 中加入 `Bash(ssh gpu-debug:*)`。
 - 免确认之前，先确认调试账号在 `/work` 中只能写 `/work/debug`：执行 `ssh gpu-debug 'find /work -xdev -writable ! -path "/work/debug*" | head'`，没有输出才说明满足。
@@ -117,6 +117,7 @@ python3 -I /path/to/04_project.py                 # 换成脚本的实际路径
 
 - 每条 `ssh gpu-debug` 都会重新建立连接并复核容器，固定开销明显高于本地命令。连续的多步操作可以合并成一条，例如 `ssh gpu-debug 'python3 prepare.py && python3 train.py --dry-run'`。
 - SSH 断开（包括调试工具因超时中止命令）不会结束容器里已经启动的程序。长时间运行的命令请用 `timeout` 包住，例如 `ssh gpu-debug 'timeout 30m python3 train.py'`。用 `ssh gpu-debug 'ps -eo pid,etime,args'` 查看残留进程，再用 `ssh gpu-debug 'kill 进程号'` 结束。多个项目共用容器时，只结束自己项目启动的进程。
+- 网络中断后，`gpu_server` 每 15 秒重连一次，失效的旧会话约 90 秒后自动清理，一般在网络恢复后几分钟内就能继续使用。容器不受影响，后台任务照常运行。`gpu_server` 重启后容器会自动启动，但其中的进程和 `/tmp` 不会保留。超过 5 分钟仍连不上时，按下文故障处理表排查。
 - 连接不分配终端，`top`、Python 交互模式这类交互式程序无法使用。
 - `gpu_server` 只登记一把调试公钥，同一时间只有部署时选定的那个 `model_server` 用户能使用 `gpu-debug`。换用户需要三台机器按首次安装的顺序重新配对。
 - 调试密钥设了口令时，口令由 `model_server` 上的专用 ssh-agent 保管，`model_server` 重启后需要重新解锁，见下文故障处理表。
@@ -142,6 +143,7 @@ python3 -I /path/to/04_project.py                 # 换成脚本的实际路径
 | 为已有部署补上断线自动恢复 | 新版在 `jumper` 和 `model_server` 的 sshd 规则中加入了会话保活，网络中断后约 2 分钟内清理失效会话。把新脚本放到这两台机器：在 `jumper` 运行 `02_jumper.py` 选 `2`，沿用已有授权更新规则；在 `model_server` 运行 `03_model_server.py`，选择原普通用户后选 `3`。`gpu_server` 不需要改动。新规则只对之后建立的连接生效；要让正在运行的隧道立即用上，在 `gpu_server` 执行 `sudo systemctl restart dbg-gpu-uplink`，连接会短暂中断后自动恢复。 |
 | `model_server` 上 `22022` 在监听，但 `ssh gpu-debug` 超时（提示 `banner exchange`） | 网络中断后，旧会话可能仍占着端口，新隧道无法接管。在 `gpu_server` 执行 `sudo journalctl -u dbg-gpu-uplink -n 20`，如果看到 `remote port forwarding failed`，就在 `model_server` 执行 `sudo pkill -u dbg-relay`，隧道约 15 秒后自动重连。更新到新版规则后，这类会话会被自动清理。 |
 | `ssh gpu-debug` 提示 `Permission denied (publickey)`，`model_server` 刚重启过 | 调试密钥设了口令，专用 agent 已随重启退出。在 `model_server` 重新运行 `03_model_server.py`，选择原普通用户，再选 `2` 解锁。 |
+| `ssh gpu-debug` 提示“GPU 调试入口拒绝执行”，`gpu_server` 刚重启过 | 容器没有随 Docker 启动起来。在 `gpu_server` 运行脚本选 `2`，脚本发现登记的容器已停止时，会询问是否启动它。 |
 | 更换后旧容器仍在运行 | 见下文“更换镜像、GPU 或项目目录”第 4 步。 |
 | 位置核查一直命中 | 输出只显示类别，不显示内容。先在 `gpu_server` 本机核对该类别的内容；命中的是与位置无关的通用文本时，改用更具体的核查词，规则见“核查词怎么填”。 |
 
