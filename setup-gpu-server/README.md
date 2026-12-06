@@ -21,7 +21,7 @@
 
 - **三台服务器**使用 Ubuntu 24.04、Python 3、OpenSSH、systemd 和 sudo。`jumper` 和 `model_server` 的 SSH 服务需启用 Ed25519 主机密钥，并使用 Ubuntu 默认的 `UsePAM yes`。如已配置 SSH 账号准入名单（`AllowUsers`、`AllowGroups`），需要放行专用账号：`jumper` 上放行 `dbg-hop`，经 GA 进来的来源地址不固定，可以不限地址；`model_server` 上放行来自 `jumper` 内网地址的 `dbg-relay`。建议写在单独的 `/etc/ssh/sshd_config.d/10-gpu-debug-allow.conf` 中，不必改动原有名单，多个文件中的 `AllowUsers` 会合并生效。名单缺少专用账号时，脚本会停下并给出要添加的那一行。
 - **网络**需要两个目标地址。第一个是 `gpu_server` 可以访问的 `jumper` GA 地址，第二个是 `jumper` 可以访问的 `model_server` 内网地址。两端的 SSH TCP 端口默认均为 `22`。调试入口分别绑定在 `model_server` 的 `127.0.0.1:22022` 和 `gpu_server` 的 `127.0.0.1:22110`。GA 地址指 `gpu_server` 访问 `jumper` 时使用的入口，例如云厂商全球加速（Global Accelerator）分配的地址；能直连时填 `jumper` 的地址即可。脚本只支持 IPv4，请填写 IPv4 地址或能解析为 IPv4 的 DNS 名称。
-- **`gpu_server`** 需要 NVIDIA 驱动、支持 `bind-recursive=disabled` 的 rootful Docker、NVIDIA Container Toolkit 和已下载的项目镜像。镜像需包含 `/bin/sh`、`/bin/sleep`、`cat` 和 `env`。容器里的普通用户必须能从默认 `PATH` 运行 `python3`（3.9 或更高版本）并导入 `ctypes`。容器离线运行，请将项目依赖装进镜像。用 `nvidia-smi -L` 查看设备，用 `sudo docker image ls` 查看本地镜像。
+- **`gpu_server`** 需要 NVIDIA 驱动、支持 `bind-recursive=disabled` 的 rootful Docker、NVIDIA Container Toolkit 和已下载的项目镜像。镜像需包含 `/bin/sh`、`/bin/sleep`、`cat` 和 `env`。容器里的普通用户必须能从默认 `PATH` 运行 `python3`（3.9 或更高版本）并导入 `ctypes`。容器离线运行，请将项目依赖装进镜像。个别缺少的 Python 包，调试时可以从 `model_server` 下载后补装到 `/work/debug`，见“日常调试”。用 `nvidia-smi -L` 查看设备，用 `sudo docker image ls` 查看本地镜像。
 
 ## 首次安装
 
@@ -67,10 +67,19 @@ ssh gpu-debug 'pwd'     # 预期输出 /work
 
 **用 Claude Code 调试。**
 
-- 验收通过后，脚本会为调试用户生成 `~/gpu-work/CLAUDE.md`。内容包括容器环境、镜像里实际可用的工具、“改动只放 `/work/debug`”的规则，以及写文件、跑长任务的写法。文件已存在时不会覆盖你的改动；没改过的文件会在镜像变化后更新工具列表。
+- 验收通过后，脚本会为调试用户生成 `~/gpu-work/CLAUDE.md`。内容包括容器环境、镜像里实际可用的工具、“改动只放 `/work/debug`”的规则，写文件、跑长任务的写法，以及下载数据、补 Python 依赖的方法和规则。文件已存在时不会覆盖你的改动；没改过的文件会在镜像变化后更新工具列表。
 - 在 `model_server` 上执行 `cd ~/gpu-work && claude` 即可开始。
 - Claude Code 执行 `ssh gpu-debug` 时默认逐条请你确认。在确认弹窗中选择“不再询问”只对当前目录生效。要让所有项目都免确认，在用户级的 `~/.claude/settings.json` 的 `permissions.allow` 中加入 `Bash(ssh gpu-debug:*)`。
 - 免确认之前，先确认调试账号在 `/work` 中只能写 `/work/debug`：执行 `ssh gpu-debug 'find /work -xdev -writable ! -path "/work/debug*" | head'`，没有输出才说明满足。
+- 需要下载数据或补 Python 依赖时，1 GB 以内的文件由 Claude 在 `model_server` 上下载，再经 `ssh gpu-debug` 写进 `/work/debug`。容器始终不联网，下载站看到的是 `model_server` 的地址，`gpu_server` 的出口地址不会暴露。超过 1 GB 的文件，Claude 会先问你，再按下文交给管理员在 `gpu_server` 上下载。说明里规定了下载来源（PyPI、Hugging Face、GitHub 和你指定的镜像站）、补依赖只用固定版本的 wheel，以及联网请求里不得带容器里看到的内容。你这边要做三件事：`curl`、`wget` 这类联网命令不要加入免确认名单，这样每次下载的地址都要经你确认；`gpu_server` 的内核和 NVIDIA 驱动保持更新；运行下载来的代码前，先按上一条确认 `/work` 中只有 `/work/debug` 可写。
+
+**大文件由管理员在 `gpu_server` 下载。** 超过 1 GB 的文件，Claude 先问你，再把下载项写进 `/work/debug/downloads/list.txt`，每行“下载地址 保存路径 sha256”。管理员在 `gpu_server` 运行 `sudo python3 -I 01_gpu_server.py`，选 `7`。脚本列出每一项，确认后直接下载到项目目录的 `debug/downloads/`，速度不受隧道限制；结果写入同目录的 `result.txt`，Claude 在容器中即可使用。宿主机经代理上网时，改为运行 `sudo https_proxy=http://代理地址:端口 python3 -I 01_gpu_server.py`。
+
+- 挂载目录里只放清单，不放可执行的脚本。挂载目录对调试端可写，如果下载脚本放在那里，Claude 就能改动管理员在宿主机上以 root 执行的代码。下载程序是 01 脚本自带的，只把清单当数据读取。
+- 只下载 https 地址，域名限于 `/etc/dbg-gpu/download-domains` 中的列表，默认是 PyPI、Hugging Face 和 GitHub。镜像站由管理员在这个文件中添加，调试端改不了它。跳转到列表以外的域名同样会被拒绝。
+- 每一项都按 sha256 核对，不符即丢弃。这样容器只会拿到预先确定的文件，代理拦截页面这类可能带有公司网络信息的内容进不去。没有 sha256 的项需要管理员单独同意，返回网页的项一律拒收。写给调试端的 `result.txt` 只有固定的状态词，原始报错只显示在管理员的终端。
+- 下载以 `dbg-run` 身份进行：读取清单之前就放弃 root，写入时不跟随符号链接，只能写进 `debug/downloads`。磁盘剩余空间低于 2 GB 时停止。
+- 宿主机下载时，下载站看到的是公司的出口地址，这和管理员平时在宿主机上下载一样。调试端只拿到核对过的文件和状态，看不到这些网络信息。
 
 **在其他项目中使用。** 新项目的目录在 `model_server` 上任选。把 [`04_project.py`](./04_project.py) 也放到 `model_server` 上调试用户能读取的位置。进入项目目录后，以调试用户身份运行，不加 `sudo`：
 
@@ -118,7 +127,7 @@ python3 -I /path/to/04_project.py                 # 换成脚本的实际路径
 | 隧道日志显示 `dbg-hop@…: Permission denied (publickey)` | `jumper` 拒绝了 `dbg-hop`。在 `jumper` 执行 `sudo journalctl -u ssh --since -15min \| grep dbg-hop`，看到 `not allowed because not listed in AllowUsers` 时，按“部署前准备”放行。显示的是 `dbg-relay@…` 时，同样在 `model_server` 上处理。 |
 | 隧道日志显示 `Connection to UNKNOWN port 65535 timed out` | `jumper` 转发不到 `model_server`。最常见的原因是配对时在 `jumper` 上填错了 `model_server` 地址，在 `jumper` 执行 `sudo grep -o 'permitopen="[^"]*"' /etc/ssh/dbg-keys/dbg-hop` 核对。地址不对时，按首次安装的顺序重新配对，在 `jumper` 上填入正确地址；`gpu_server` 窗口里输入 `r` 改不了这个地址。地址正确时，检查 `jumper` 到 `model_server` 22 端口的防火墙。 |
 | `/work/debug` 写入失败，或真实文件无法读取 | 在 `gpu_server` 检查项目目录和 `dbg-run` 的读写权限，修正后在原窗口重试。 |
-| 暂停、恢复或查看状态 | 在 `gpu_server` 重新运行同一脚本。选 `5` 暂停隧道，选 `2` 用上次授权启动，选 `3` 查看状态，选 `4` 复查位置线索，选 `6` 更换镜像、GPU 或项目目录。 |
+| 暂停、恢复或查看状态 | 在 `gpu_server` 重新运行同一脚本。选 `5` 暂停隧道，选 `2` 用上次授权启动，选 `3` 查看状态，选 `4` 复查位置线索，选 `6` 更换镜像、GPU 或项目目录，选 `7` 按调试端的清单下载文件。 |
 | 重新验收或解锁调试密钥 | 在 `model_server` 重新运行同一脚本，选择原普通用户，再选 `2`。 |
 | 为已有部署补上断线自动恢复 | 新版在 `jumper` 和 `model_server` 的 sshd 规则中加入了会话保活，网络中断后约 2 分钟内清理失效会话。把新脚本放到这两台机器：在 `jumper` 运行 `02_jumper.py` 选 `2`，沿用已有授权更新规则；在 `model_server` 运行 `03_model_server.py`，选择原普通用户后选 `3`。`gpu_server` 不需要改动。新规则只对之后建立的连接生效；要让正在运行的隧道立即用上，在 `gpu_server` 执行 `sudo systemctl restart dbg-gpu-uplink`，连接会短暂中断后自动恢复。 |
 | `model_server` 上 `22022` 在监听，但 `ssh gpu-debug` 超时（提示 `banner exchange`） | 网络中断后，旧会话可能仍占着端口，新隧道无法接管。在 `gpu_server` 执行 `sudo journalctl -u dbg-gpu-uplink -n 20`，如果看到 `remote port forwarding failed`，就在 `model_server` 执行 `sudo pkill -u dbg-relay`，隧道约 15 秒后自动重连。更新到新版规则后，这类会话会被自动清理。 |

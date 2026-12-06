@@ -7,6 +7,7 @@ import csv
 import fcntl
 import grp
 import hashlib
+import http.client
 import io
 import ipaddress
 import json
@@ -14,11 +15,15 @@ import os
 import pwd
 import re
 import socket
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 PACKET_FIELDS = {
@@ -40,6 +45,17 @@ SSH_UNIT = "dbg-gpu-sshd.service"
 UP_UNIT = "dbg-gpu-uplink.service"
 DOCKER = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
 LOCK = "/run/lock/dbg-gpu-setup"
+DOWNLOAD_LOCK = "/run/lock/dbg-gpu-download"
+DOWNLOAD_ALLOW = SITE / "download-domains"
+DOWNLOAD_DOMAINS = """# 宿主机按调试端清单下载时允许的域名，每行一个，子域名一并允许。
+# 镜像站等其他来源由管理员在这里添加；调试端改不了这个文件。
+pypi.org
+pythonhosted.org
+huggingface.co
+hf.co
+github.com
+githubusercontent.com
+"""
 LABEL = "local.gpu-debug.setup"
 MARKER = 'PROJECT_DIRECTORY = "/srv/dbg-gpu/work"'
 
@@ -1249,6 +1265,232 @@ def setup_gpu(saved=None, reuse=False, change=False):
                     status()
 
 
+class DownloadError(Exception):
+    """One list entry failed. The message is a fixed category, safe to hand back to the debug side."""
+
+
+def download_allowed(url, domains):
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    return (parts.scheme == "https" and "@" not in parts.netloc and port in (None, 443)
+            and any(host == d or host.endswith("." + d) for d in domains))
+
+
+class GuardedRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, domains):
+        super().__init__()
+        self.domains = domains
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not download_allowed(newurl, self.domains):
+            raise DownloadError("跳转到了允许范围之外的地址")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def parse_download_list(text, domains):
+    entries, problems, seen = [], [], set()
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        if len(fields) != 3 or not all(field.isprintable() for field in fields):
+            problems.append(f"第 {number} 行应为三项：下载地址 保存路径 sha256，没有 sha256 时写 -。")
+            continue
+        url, path, digest = fields[0], fields[1], fields[2].lower()
+        parts = path.split("/")
+        if not download_allowed(url, domains):
+            problems.append(f"第 {number} 行的地址不是 https，或域名不在允许列表中。")
+        if (not re.fullmatch(r"[\w.+-]+(?:/[\w.+-]+)*", path) or len(parts) > 12 or path in ("list.txt", "result.txt")
+                or any(p in (".", "..") or p.startswith(".dl-") or len(p.encode()) > 200 for p in parts)):
+            problems.append(f"第 {number} 行的保存路径只能用文字、数字和 . _ - + /，也不能有 . 或 .. 这样的路径段。")
+        elif path in seen:
+            problems.append(f"第 {number} 行的保存路径与前面重复。")
+        seen.add(path)
+        if digest != "-" and not re.fullmatch(r"[0-9a-f]{64}", digest):
+            problems.append(f"第 {number} 行的 sha256 应为 64 位十六进制，没有时写 -。")
+        entries.append((url, path, None if digest == "-" else digest))
+    if not entries and not problems:
+        problems.append("清单里没有下载项。")
+    return entries, problems
+
+
+def ensure_space(fd, incoming=0):
+    st = os.fstatvfs(fd)
+    if st.f_bavail * st.f_frsize - incoming < 2 << 30:
+        raise DownloadError("磁盘剩余空间不足 2 GB")
+
+
+def file_digest(name, dir_fd):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise DownloadError("保存路径已被其他类型的文件占用")
+        h = hashlib.sha256()
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fetch_entry(url, path, digest, top, domains):
+    *folders, name = path.split("/")
+    fd = os.dup(top)
+    try:
+        # Walk with dir_fd and O_NOFOLLOW so a link planted by the debug side cannot redirect the write.
+        for folder in folders:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(folder, 0o750, dir_fd=fd)
+            inner = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = inner
+        try:
+            existing = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if not stat.S_ISREG(existing.st_mode):
+                raise DownloadError("保存路径已被其他类型的文件占用")
+            have = file_digest(name, fd)
+            if digest is None or have == digest:
+                return "已存在", have
+        opener = urllib.request.build_opener(GuardedRedirect(domains))
+        request = urllib.request.Request(url, headers={"User-Agent": "gpu-debug-download"})
+        with opener.open(request, timeout=60) as resp:
+            # A proxy block page can carry company network details; it must not land in the container as a file.
+            if resp.headers.get_content_type() == "text/html" and not name.endswith((".html", ".htm")):
+                raise DownloadError("返回的是网页，不是文件")
+            length = resp.headers.get("Content-Length", "")
+            total = int(length) if length.isdigit() else None
+            ensure_space(fd, total or 0)
+            temp = f".dl-{name}.{os.getpid()}.part"
+            out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=fd)
+            try:
+                h, size, shown = hashlib.sha256(), 0, time.monotonic()
+                with os.fdopen(out, "wb") as f:
+                    while chunk := resp.read(1 << 20):
+                        f.write(chunk)
+                        h.update(chunk)
+                        size += len(chunk)
+                        if time.monotonic() - shown >= 5:
+                            shown = time.monotonic()
+                            ensure_space(fd)
+                            print(f"    已下载 {size / 2**30:.2f} GiB" + (f" / {total / 2**30:.2f} GiB" if total else ""),
+                                  flush=True)
+                    f.flush()
+                    os.fsync(f.fileno())
+                if total is not None and size != total:
+                    raise DownloadError("下载不完整")
+                got = h.hexdigest()
+                if digest is not None and got != digest:
+                    raise DownloadError("sha256 不符，已丢弃")
+                os.rename(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp, dir_fd=fd)
+                raise
+        return "完成", got
+    finally:
+        os.close(fd)
+
+
+def write_download_result(top, rows):
+    temp = f".dl-result.{os.getpid()}.{time.monotonic_ns()}"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=top)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("".join(f"{status}\t{path}\t{digest}\n" for status, path, digest in rows))
+    os.rename(temp, "result.txt", src_dir_fd=top, dst_dir_fd=top)
+
+
+def drop_privileges(u):
+    os.setgroups([])
+    os.setresgid(u.pw_gid, u.pw_gid, u.pw_gid)
+    os.setresuid(u.pw_uid, u.pw_uid, u.pw_uid)
+    os.umask(0o027)
+    os.chdir("/")
+    need(os.getresuid() == (u.pw_uid,) * 3 and os.getresgid() == (u.pw_gid,) * 3, "无法切换到 dbg-run。")
+
+
+def download_requests():
+    """Download what the debug side listed in debug/downloads/list.txt. The list is data; nothing in it runs."""
+    saved = json.loads(original(SAVED) or "{}")
+    need(saved.get("work"), "没有找到已发布的项目目录，请先完成部署。")
+    allow = original(DOWNLOAD_ALLOW)
+    if allow is None:
+        atomic(DOWNLOAD_ALLOW, DOWNLOAD_DOMAINS, 0o644)
+        allow = DOWNLOAD_DOMAINS
+        print(f"已创建允许下载的域名列表 {DOWNLOAD_ALLOW}。需要镜像站时，由管理员在其中添加。")
+    domains = [d.strip().lower().strip(".") for d in allow.splitlines() if d.strip() and not d.lstrip().startswith("#")]
+    try:
+        u = pwd.getpwnam("dbg-run")
+    except KeyError:
+        raise SetupError("找不到 dbg-run 账号，请先完成部署。") from None
+    with locked(DOWNLOAD_LOCK):
+        base = os.open(saved["work"], os.O_RDONLY | os.O_DIRECTORY)
+        # The debug side controls everything under debug/: from here on, read and write only as dbg-run.
+        drop_privileges(u)
+        try:
+            debug = os.open("debug", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
+            top = os.open("downloads", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=debug)
+            listing = os.open("list.txt", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=top)
+        except FileNotFoundError:
+            raise SetupError("调试端还没有提交下载清单 /work/debug/downloads/list.txt。") from None
+        with os.fdopen(listing, "rb") as f:
+            need(stat.S_ISREG(os.fstat(f.fileno()).st_mode), "下载清单不是普通文件。")
+            raw = f.read((1 << 20) + 1)
+        need(len(raw) <= 1 << 20, "下载清单超过 1 MB。")
+        try:
+            entries, problems = parse_download_list(raw.decode("utf-8"), domains)
+        except UnicodeDecodeError:
+            entries, problems = [], ["清单不是 UTF-8 文本。"]
+        if problems:
+            write_download_result(top, [("清单有误", p, "-") for p in problems])
+            raise SetupError("下载清单有误，未下载任何文件：\n  " + "\n  ".join(problems)
+                             + "\n已写入 result.txt，请让调试端改好清单后重试。")
+        print(f"\n调试端提交了 {len(entries)} 项下载，保存到 {saved['work']}/debug/downloads：")
+        for number, (url, path, digest) in enumerate(entries, 1):
+            print(f"  {number}) {path}" + ("" if digest else "  （没有 sha256）") + f"\n     {url}")
+        rows = []
+        unchecked = [path for _, path, digest in entries if digest is None]
+        if unchecked and not confirm(f"其中 {len(unchecked)} 项没有 sha256，无法确认下载到的就是预期文件，"
+                                     "例如代理返回的拦截页面可能带有公司网络的信息。这些项也下载吗"):
+            rows += [("未下载：管理员未同意", path, "-") for path in unchecked]
+            entries = [e for e in entries if e[2] is not None]
+        if not entries or not confirm(f"现在下载 {len(entries)} 项吗"):
+            write_download_result(top, rows + [("未下载：管理员未同意", path, "-") for _, path, _ in entries])
+            raise SetupError("未下载任何文件。")
+        try:
+            for number, (url, path, digest) in enumerate(entries, 1):
+                print(f"[{number}/{len(entries)}] {path}", flush=True)
+                try:
+                    status, got = fetch_entry(url, path, digest, top, domains)
+                except DownloadError as exc:
+                    status, got = f"失败：{exc}", "-"
+                except urllib.error.HTTPError as exc:
+                    status, got = f"失败：HTTP {exc.code}", "-"
+                except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, ssl.SSLError) as exc:
+                    print(f"    {type(exc).__name__}: {exc}")
+                    status, got = "失败：网络错误", "-"
+                except OSError as exc:
+                    print(f"    {type(exc).__name__}: {exc}")
+                    status, got = "失败：本地写入错误", "-"
+                print(f"    {status}")
+                rows.append((status, path, got))
+                write_download_result(top, rows)
+        except KeyboardInterrupt:
+            done = {path for _, path, _ in rows}
+            write_download_result(top, rows + [("未下载：已中止", p, "-") for _, p, _ in entries if p not in done])
+            raise
+    ready = sum(status in ("完成", "已存在") for status, _, _ in rows)
+    failed = sum(status.startswith("失败") for status, _, _ in rows)
+    skipped = len(rows) - ready - failed
+    print(f"\n处理完毕：{ready} 项可用，{failed} 项失败" + (f"，{skipped} 项未下载" if skipped else "")
+          + "。结果已写入 result.txt，调试端可在 /work/debug/downloads 中使用。")
+
+
 def gpu_wizard():
     root()
     print("请使用本机已有的 NVIDIA 驱动和 CUDA 项目镜像。稍后选择的真实项目目录会挂到 /work，调试结果可写入 /work/debug。")
@@ -1257,14 +1499,14 @@ def gpu_wizard():
         setup_gpu()
         return
     print("检测到已有配置。1 重新配对安装　2 使用上次授权启动　3 查看状态　4 复查位置线索　5 暂停隧道\n"
-          "　　　　　　　　6 更换镜像、GPU 或项目目录（不需要重新配对）")
-    action = ask("选择操作", "1", validate=lambda v: menu_choice(v, "123456"))
+          "　　　　　　　　6 更换镜像、GPU 或项目目录（不需要重新配对）　7 按调试端的清单下载文件")
+    action = ask("选择操作", "1", validate=lambda v: menu_choice(v, "1234567"))
     if action == "1":
         setup_gpu(saved)
     elif action in ("2", "6"):
         setup_gpu(saved, reuse=True, change=action == "6")
     else:
-        {"3": status, "4": audit, "5": pause}[action]()
+        {"3": status, "4": audit, "5": pause, "7": download_requests}[action]()
 
 
 if __name__ == "__main__":
