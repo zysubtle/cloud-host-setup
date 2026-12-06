@@ -22,7 +22,7 @@ from pathlib import Path
 PACKET_FIELDS = {
     "GPU1":   ("hop_login", "relay_login", "entry_host"),
     "JUMP1":  ("id", "relay_login", "entry_host", "jump_host", "address", "port"),
-    "CLAUDE1": ("id", "jump_host", "relay_host", "client_login", "address", "port"),
+    "MODEL_SERVER1": ("id", "jump_host", "relay_host", "client_login", "address", "port"),
 }
 
 SSH_DIR = Path("/etc/ssh")
@@ -156,7 +156,7 @@ def root():
 
 
 def human_user():
-    need(os.geteuid() != 0 and not os.environ.get("SUDO_USER"), "用户阶段未切换为 Claude 的普通用户，已停止写入。")
+    need(os.geteuid() != 0 and not os.environ.get("SUDO_USER"), "写入用户配置需要使用 model_server 上选定的普通账号。")
 
 
 def directory(path, mode=0o755):
@@ -525,7 +525,7 @@ def verify(sample):
     if p.stderr:
         print(p.stderr, file=sys.stderr, end="")
     need(p.returncode == 0, "端到端验收未通过，请核对上方的具体项目。")
-    print("通过 · model_server 已在 gpu_server 的容器中使用 CUDA。可启动 claude，在对话中让它通过 ssh gpu-debug 运行项目。")
+    print("通过 · model_server 已在 gpu_server 的容器中使用 CUDA。现在可通过 ssh gpu-debug 运行项目。")
 
 
 def choose_account():
@@ -535,10 +535,10 @@ def choose_account():
         except KeyError:
             raise SetupError("本机找不到这个用户。") from None
         need(user.pw_uid != 0 and user.pw_gid != 0 and Path(user.pw_dir).is_absolute()
-             and Path(user.pw_dir).is_dir(), "请填平时运行 Claude 的普通账号。")
+             and Path(user.pw_dir).is_dir(), "请填写 model_server 上有主目录的普通账号。")
         return user
     default = os.environ.get("SUDO_USER")
-    return ask("model_server 上平时运行 Claude Code 的 Linux 用户名", default if default != "root" else None, existing)
+    return ask("model_server 上用于远程调试的普通 Linux 用户名", default if default != "root" else None, existing)
 
 
 def become_user(user):
@@ -555,7 +555,7 @@ def become_user(user):
 
 
 def identity_agent(identity):
-    # Keep an encrypted key usable by Claude without importing the Mac's agent into this session.
+    # Keep the encrypted key available to the debug user through a dedicated agent on model_server.
     if run(["ssh-keygen", "-y", "-P", "", "-f", identity], check=False).returncode == 0:
         return "none"
     folder = directory(identity.parent / "gpu-debug-agent", 0o700)
@@ -600,13 +600,13 @@ def wait_and_verify():
     repeat_step(verify, sample)
 
 
-def claude_wizard():
+def model_server_wizard():
     root()
     with locked("/run/lock/dbg-relay-setup"):
-        claude_session()
+        model_server_session()
 
 
-def claude_session():
+def model_server_session():
     user = choose_account()
     if (SSH_DIR / "dbg-keys/dbg-relay").is_file():
         action = ask("检测到已有配置。1 重新配对安装　2 仅验收或解锁已有密钥", "1", lambda v: menu_choice(v, "12"))
@@ -624,9 +624,9 @@ def claude_session():
     client_key = repeat_step(install_client, data["entry_host"])
     outgoing = {"id": data["id"], "jump_host": data["jump_host"], "relay_host": relay_key,
                 "client_login": client_key, "address": data["address"], "port": data["port"]}
-    give("CLAUDE1", outgoing, "gpu_server")
+    give("MODEL_SERVER1", outgoing, "gpu_server")
     wait_and_verify()
 
 
 if __name__ == "__main__":
-    start_wizard("model_server · 请保留窗口至 GPU 验收完成", claude_wizard)
+    start_wizard("model_server · 请保留窗口至 GPU 验收完成", model_server_wizard)
