@@ -1,13 +1,13 @@
-# 用 Claude Code 调试远端 GPU
+# 在 `model_server` 上调试远端 GPU
 
-在 MacBook 上沿用现有的 Mosh 登录命令，经 `jumper` 进入 `model_server`，在那里运行 Claude Code。`model_server` 通过 `ssh gpu-debug '命令'` 调用 `gpu_server` 的容器，可以读取真实项目文件、修改有写权限的代码，并收到标准输出、标准错误和退出码。
+在 MacBook 上沿用现有的 Mosh 登录命令，经 `jumper` 进入 `model_server`。在 `model_server` 上执行 `ssh gpu-debug '命令'` 即可调用 `gpu_server` 的容器，读取真实项目文件、修改有写权限的代码，并收到标准输出、标准错误和退出码。
 
 | 角色 | 用途 |
 |---|---|
 | MacBook | 使用已有的 Mosh 登录别名。部署时打开三个管理终端，分别进入下面三台服务器。 |
 | `gpu_server` | 保存项目和数据，运行 GPU 容器，并向 `jumper` 发起 SSH 连接。 |
 | `jumper` | 接收来自 `gpu_server` 的连接，转发到 `model_server` 的 SSH 端口。 |
-| `model_server` | 运行 Claude Code，提供本地调试入口 `127.0.0.1:22022`。 |
+| `model_server` | 运行调试工具，通过本机入口 `127.0.0.1:22022` 访问 GPU 容器。 |
 
 这三个名称表示角色。脚本询问网络地址时，请填写相应机器实际可达的 IP 或 DNS 名称。
 
@@ -30,11 +30,11 @@ cd cloud-host-setup/setup-gpu-server
 
 | 顺序与机器 | 在脚本所在目录执行 | 这个窗口的下一步 |
 |---|---|---|
-| 1 · `gpu_server` · [脚本](./01_gpu_server.py) | `sudo python3 -I 01_gpu_server.py` | 复制以 `GPU1` 开头的整行，交给 `jumper`。保留窗口，等待 `CLAUDE1`。 |
+| 1 · `gpu_server` · [脚本](./01_gpu_server.py) | `sudo python3 -I 01_gpu_server.py` | 复制以 `GPU1` 开头的整行，交给 `jumper`。保留窗口，等待 `MODEL_SERVER1`。 |
 | 2 · `jumper` · [脚本](./02_jumper.py) | `sudo python3 -I 02_jumper.py` | 粘贴 `GPU1`，填写 `model_server` 的内网地址，需要时附上 `:端口`。把输出的 `JUMP1` 整行交给 `model_server`。此窗口可以关闭。 |
-| 3 · `model_server` · [脚本](./03_model_server.py) | `sudo python3 -I 03_model_server.py` | 选择平时运行 Claude Code 的普通 Linux 用户，粘贴 `JUMP1`。把输出的 `CLAUDE1` 整行粘贴回第 1 个窗口，保留本窗口等待验收。 |
+| 3 · `model_server` · [脚本](./03_model_server.py) | `sudo python3 -I 03_model_server.py` | 选择用于远程调试的普通 Linux 用户，粘贴 `JUMP1`。把输出的 `MODEL_SERVER1` 整行粘贴回第 1 个窗口，保留本窗口等待验收。 |
 
-`GPU1`、`JUMP1`、`CLAUDE1` 是配对行开头的固定标记，复制时请保留整行。私钥保存在生成它的机器上。
+`GPU1`、`JUMP1`、`MODEL_SERVER1` 是配对行开头的固定标记，复制时请保留整行。私钥保存在生成它的机器上。
 
 **回到 `gpu_server` 窗口。** 填写 `jumper` 的 GA 地址和项目目录的绝对路径，再从两份本机列表中选择。
 
@@ -49,22 +49,23 @@ cd cloud-host-setup/setup-gpu-server
 
 ## 日常调试
 
-在 MacBook 上使用平时的 Mosh 登录命令。进入 `model_server` 后，以部署时选定的普通用户运行以下命令。
+在 MacBook 上使用平时的 Mosh 登录命令。进入 `model_server` 后，以部署时选定的普通用户确认容器工作目录。
 
 ```bash
 ssh gpu-debug 'pwd'     # 预期输出 /work
-claude
 ```
 
-给 Claude 的调试指令可以这样写。
+在同一终端启动平时使用的调试工具后，可以输入以下指令。
 
 > 请通过 `ssh gpu-debug` 查看 `/work` 下的项目和真实输入，运行程序，读取错误日志。把调试改动和日志放到 `/work/debug`。
 
 `gpu_server` 上选定的项目目录整体挂载到 `/work`。例如选择 `/data/project` 后，`/data/project/data` 在容器中就是 `/work/data`。`/work/debug` 用于保存修改、日志和结果。已有文件沿用宿主机权限，请让 `dbg-run` 能读取输入并遍历目录。如果 `debug/` 已存在，也要确认该账号能写入。源目录下的嵌套挂载会被排除，数据在独立磁盘上时，可直接选该盘上的项目目录。
 
-**位置核查范围。** `gpu_server` 在本地检查容器可见的环境、DNS、内核启动参数、挂载来源和部分设备标签。项目的宿主机路径也可能出现在挂载信息中。检查通过表示所查字段未命中输入的词。`jumper` 或 GA 的连接记录仍可能包含 `gpu_server` 的出口地址，应单独管理 `model_server` 上 Claude 运行账号对这些日志的访问权限。
+**位置核查范围。** `gpu_server` 在本地检查容器可见的环境、DNS、内核启动参数、挂载来源和部分设备标签。项目的宿主机路径也可能出现在挂载信息中。检查通过表示所查字段未命中输入的词。`jumper` 或 GA 的连接记录仍可能包含 `gpu_server` 的出口地址，应单独管理 `model_server` 上调试账号对这些日志的访问权限。
 
 ## 升级、复查与故障处理
+
+已有配对可继续使用原密钥和配置。若新旧脚本混用，且正在粘贴本次 `model_server` 回传的最后一行，只需把第一个空格前的标记改为 `gpu_server` 窗口提示的值，空格后的 JSON 原样保留。
 
 | 场景 | 操作 |
 |---|---|
@@ -79,7 +80,7 @@ claude
 
 出现 `exec: "python3": executable file not found in $PATH` 时，安装脚本已经在宿主机上运行。报错的是所选镜像里的 Python。新版会在暂停现有隧道、创建正式调试容器前，用一个临时容器检查解释器版本和 `ctypes`。临时容器使用调试账号，检查时不挂载项目目录。
 
-1. 保留 `gpu_server` 的安装窗口。在「处理后回车重试」按回车，沿用已有地址和项目目录，重新选择带 Python 的项目镜像。如果在另一个终端刚准备好镜像，可在镜像菜单输入 `r` 刷新。本轮会复用已经粘贴的 `CLAUDE1`。
+1. 保留 `gpu_server` 的安装窗口。在「处理后回车重试」按回车，沿用已有地址和项目目录，重新选择带 Python 的项目镜像。如果在另一个终端刚准备好镜像，可在镜像菜单输入 `r` 刷新。本轮会复用已经粘贴的 `MODEL_SERVER1`。
 2. 如果旧版已经用原镜像启动了容器，在「需要修改上述容器名或资源配置吗」输入 `y`，另取一个未使用的容器名，例如 `dbg-gpu-debug-py`。继续选用原来的项目目录即可保留 `/work` 里的代码和数据。
 
 **只有基础镜像时。** 如果原项目镜像基于 Ubuntu 22.04 或 24.04，且构建机能访问 APT 软件源，可在另一个终端执行以下命令。输入原项目镜像的实际名称和标签，构建出的新镜像会继承它的文件和依赖。
