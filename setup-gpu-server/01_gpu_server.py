@@ -4,6 +4,7 @@ import argparse
 import base64
 import contextlib
 import csv
+import errno
 import fcntl
 import grp
 import hashlib
@@ -56,6 +57,12 @@ hf.co
 github.com
 githubusercontent.com
 """
+# 每个项目的调试目录是 /work/debug 下一级的 <名称>，大文件清单在 <名称>/downloads/list.txt。
+# 04_project.py 只接受符合这个规则的名称；不符合的目录名不会显示在管理员的终端上。
+DEBUG_NAME = re.compile(r"[\w+-][\w.+-]{0,99}")
+# result.txt 中这些状态表示该项已处理完；出现失败或中止时，管理员下次选 7 会再次看到这份清单。
+FINAL_STATUSES = ("完成", "已存在", "未下载：管理员未同意", "清单有误")
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 LABEL = "local.gpu-debug.setup"
 MARKER = 'PROJECT_DIRECTORY = "/srv/dbg-gpu/work"'
 
@@ -1414,8 +1421,133 @@ def drop_privileges(u):
     need(os.getresuid() == (u.pw_uid,) * 3 and os.getresgid() == (u.pw_gid,) * 3, "无法切换到 dbg-run。")
 
 
+def read_small(name, dir_fd, limit=1 << 20):
+    """Read a regular file of at most 1 MB that the debug side may have swapped for a link or a pipe."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise DownloadError(f"{name} 不是普通文件") from None
+        raise
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise DownloadError(f"{name} 不是普通文件")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise DownloadError(f"{name} 超过 1 MB")
+    return data
+
+
+def list_state(top):
+    """Why a downloads folder needs the admin: a new or edited list, or entries left unfinished last time."""
+    try:
+        listed = os.stat("list.txt", dir_fd=top, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    try:
+        handled = os.stat("result.txt", dir_fd=top, follow_symlinks=False)
+        if listed.st_mtime_ns > handled.st_mtime_ns:
+            return "新提交"
+        lines = read_small("result.txt", top).decode("utf-8", "replace").splitlines()
+    except (FileNotFoundError, DownloadError):
+        return "新提交"
+    if any(line.split("\t", 1)[0] not in FINAL_STATUSES for line in lines):
+        return "上次有未完成的项"
+    return None
+
+
+def find_download_lists(debug):
+    """Find the downloads folders that hold work for the admin: debug/downloads and debug/<名称>/downloads."""
+    found, odd = [], 0
+    with os.scandir(debug) as it:
+        names = sorted(e.name for e in it if e.name != "downloads" and e.is_dir(follow_symlinks=False))
+    for name in (None, *names):
+        try:
+            if name is None:
+                top = os.open("downloads", DIR_FLAGS, dir_fd=debug)
+            else:
+                sub = os.open(name, DIR_FLAGS, dir_fd=debug)
+                try:
+                    top = os.open("downloads", DIR_FLAGS, dir_fd=sub)
+                finally:
+                    os.close(sub)
+        except OSError:
+            continue  # No downloads folder, or a link or file in its place.
+        try:
+            reason = list_state(top)
+        except OSError:
+            reason = None
+        if reason and name is not None and not DEBUG_NAME.fullmatch(name):
+            odd += 1  # Never print such a name on the admin's terminal.
+            reason = None
+        if reason:
+            found.append(("/work/debug/" + (name + "/" if name else "") + "downloads", top, reason))
+        else:
+            os.close(top)
+    return found, odd
+
+
+def process_download_list(label, top, where, domains, fresh):
+    """Handle one list.txt and return its rows. Only fixed wording goes back to the debug side."""
+    print(f"\n== {label}/list.txt")
+    try:
+        entries, problems = parse_download_list(read_small("list.txt", top).decode("utf-8"), domains)
+    except DownloadError as exc:
+        entries, problems = [], [f"{exc}。"]
+    except UnicodeDecodeError:
+        entries, problems = [], ["清单不是 UTF-8 文本。"]
+    except OSError:
+        entries, problems = [], ["无法读取清单。"]
+    if problems:
+        rows = [("清单有误", p, "-") for p in problems]
+        write_download_result(top, rows)
+        print("清单有误，这份清单未下载任何文件：\n  " + "\n  ".join(problems)
+              + "\n已写入 result.txt，请让调试端改好后重新提交。")
+        return rows
+    print(f"共 {len(entries)} 项，保存到 {where}：")
+    for number, (url, path, digest) in enumerate(entries, 1):
+        print(f"  {number}) {path}" + ("" if digest else "  （没有 sha256）") + f"\n     {url}")
+    rows = []
+    unchecked = [path for _, path, digest in entries if digest is None]
+    if unchecked and not confirm(f"其中 {len(unchecked)} 项没有 sha256，无法确认下载到的就是预期文件，"
+                                 "例如代理返回的拦截页面可能带有公司网络的信息。这些项也下载吗"):
+        rows += [("未下载：管理员未同意", path, "-") for path in unchecked]
+        entries = [e for e in entries if e[2] is not None]
+    if not entries or not confirm(f"现在下载这份清单的 {len(entries)} 项吗"):
+        rows += [("未下载：管理员未同意", path, "-") for _, path, _ in entries]
+        if fresh:
+            write_download_result(top, rows)
+        else:
+            print("result.txt 保留上次的结果。")
+        return rows
+    try:
+        for number, (url, path, digest) in enumerate(entries, 1):
+            print(f"[{number}/{len(entries)}] {path}", flush=True)
+            try:
+                status, got = fetch_entry(url, path, digest, top, domains)
+            except DownloadError as exc:
+                status, got = f"失败：{exc}", "-"
+            except urllib.error.HTTPError as exc:
+                status, got = f"失败：HTTP {exc.code}", "-"
+            except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, ssl.SSLError) as exc:
+                print(f"    {type(exc).__name__}: {exc}")
+                status, got = "失败：网络错误", "-"
+            except OSError as exc:
+                print(f"    {type(exc).__name__}: {exc}")
+                status, got = "失败：本地写入错误", "-"
+            print(f"    {status}")
+            rows.append((status, path, got))
+            write_download_result(top, rows)
+    except KeyboardInterrupt:
+        done = {path for _, path, _ in rows}
+        write_download_result(top, rows + [("未下载：已中止", p, "-") for _, p, _ in entries if p not in done])
+        raise
+    return rows
+
+
 def download_requests():
-    """Download what the debug side listed in debug/downloads/list.txt. The list is data; nothing in it runs."""
+    """Download what the debug side listed in debug/downloads/list.txt or debug/<名称>/downloads/list.txt.
+    The lists are data; nothing in them runs."""
     saved = json.loads(original(SAVED) or "{}")
     need(saved.get("work"), "没有找到已发布的项目目录，请先完成部署。")
     allow = original(DOWNLOAD_ALLOW)
@@ -1430,66 +1562,41 @@ def download_requests():
         raise SetupError("找不到 dbg-run 账号，请先完成部署。") from None
     with locked(DOWNLOAD_LOCK):
         base = os.open(saved["work"], os.O_RDONLY | os.O_DIRECTORY)
-        # The debug side controls everything under debug/: from here on, read and write only as dbg-run.
-        drop_privileges(u)
         try:
-            debug = os.open("debug", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
-            top = os.open("downloads", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=debug)
-            listing = os.open("list.txt", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=top)
+            # The debug side controls everything under debug/: from here on, read and write only as dbg-run.
+            drop_privileges(u)
+            debug = os.open("debug", DIR_FLAGS, dir_fd=base)
         except FileNotFoundError:
-            raise SetupError("调试端还没有提交下载清单 /work/debug/downloads/list.txt。") from None
-        with os.fdopen(listing, "rb") as f:
-            need(stat.S_ISREG(os.fstat(f.fileno()).st_mode), "下载清单不是普通文件。")
-            raw = f.read((1 << 20) + 1)
-        need(len(raw) <= 1 << 20, "下载清单超过 1 MB。")
+            raise SetupError("项目目录中还没有 debug 目录，调试端还没有提交下载清单。") from None
+        finally:
+            os.close(base)
         try:
-            entries, problems = parse_download_list(raw.decode("utf-8"), domains)
-        except UnicodeDecodeError:
-            entries, problems = [], ["清单不是 UTF-8 文本。"]
-        if problems:
-            write_download_result(top, [("清单有误", p, "-") for p in problems])
-            raise SetupError("下载清单有误，未下载任何文件：\n  " + "\n  ".join(problems)
-                             + "\n已写入 result.txt，请让调试端改好清单后重试。")
-        print(f"\n调试端提交了 {len(entries)} 项下载，保存到 {saved['work']}/debug/downloads：")
-        for number, (url, path, digest) in enumerate(entries, 1):
-            print(f"  {number}) {path}" + ("" if digest else "  （没有 sha256）") + f"\n     {url}")
-        rows = []
-        unchecked = [path for _, path, digest in entries if digest is None]
-        if unchecked and not confirm(f"其中 {len(unchecked)} 项没有 sha256，无法确认下载到的就是预期文件，"
-                                     "例如代理返回的拦截页面可能带有公司网络的信息。这些项也下载吗"):
-            rows += [("未下载：管理员未同意", path, "-") for path in unchecked]
-            entries = [e for e in entries if e[2] is not None]
-        if not entries or not confirm(f"现在下载 {len(entries)} 项吗"):
-            write_download_result(top, rows + [("未下载：管理员未同意", path, "-") for _, path, _ in entries])
-            raise SetupError("未下载任何文件。")
+            lists, odd = find_download_lists(debug)
+        finally:
+            os.close(debug)
+        if odd:
+            print(f"有 {odd} 份清单所在的目录名含有不支持的字符，已跳过。调试目录名只能用文字、数字和 . _ - +，且不以 . 开头。")
+        if not lists:
+            raise SetupError("没有待处理的下载清单。调试端的清单写在 /work/debug/downloads/list.txt，"
+                             "或 /work/debug/<名称>/downloads/list.txt。")
+        print(f"\n找到 {len(lists)} 份待处理的下载清单：")
+        for label, _, reason in lists:
+            print(f"  {label}/list.txt（{reason}）")
+        results = []
         try:
-            for number, (url, path, digest) in enumerate(entries, 1):
-                print(f"[{number}/{len(entries)}] {path}", flush=True)
-                try:
-                    status, got = fetch_entry(url, path, digest, top, domains)
-                except DownloadError as exc:
-                    status, got = f"失败：{exc}", "-"
-                except urllib.error.HTTPError as exc:
-                    status, got = f"失败：HTTP {exc.code}", "-"
-                except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, ssl.SSLError) as exc:
-                    print(f"    {type(exc).__name__}: {exc}")
-                    status, got = "失败：网络错误", "-"
-                except OSError as exc:
-                    print(f"    {type(exc).__name__}: {exc}")
-                    status, got = "失败：本地写入错误", "-"
-                print(f"    {status}")
-                rows.append((status, path, got))
-                write_download_result(top, rows)
-        except KeyboardInterrupt:
-            done = {path for _, path, _ in rows}
-            write_download_result(top, rows + [("未下载：已中止", p, "-") for _, p, _ in entries if p not in done])
-            raise
+            for label, top, reason in lists:
+                where = saved["work"].rstrip("/") + label[len("/work"):]
+                results.append(process_download_list(label, top, where, domains, reason == "新提交"))
+        finally:
+            for _, top, _ in lists:
+                os.close(top)
+    rows = [row for result in results for row in result]
     ready = sum(status in ("完成", "已存在") for status, _, _ in rows)
     failed = sum(status.startswith("失败") for status, _, _ in rows)
-    skipped = len(rows) - ready - failed
+    skipped = sum(status.startswith("未下载") for status, _, _ in rows)
+    wrong = sum(result[0][0] == "清单有误" for result in results if result)
     print(f"\n处理完毕：{ready} 项可用，{failed} 项失败" + (f"，{skipped} 项未下载" if skipped else "")
-          + "。结果已写入 result.txt，调试端可在 /work/debug/downloads 中使用。")
-
+          + (f"，{wrong} 份清单有误" if wrong else "") + "。结果写在各清单旁边的 result.txt，调试端在容器中即可查看。")
 
 def gpu_wizard():
     root()

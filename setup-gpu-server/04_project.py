@@ -15,6 +15,9 @@ from pathlib import Path
 GUIDE = Path.home() / "gpu-work" / "CLAUDE.md"
 IMPORT = "@~/gpu-work/CLAUDE.md"
 BEGIN, END = "<!-- BEGIN gpu-debug -->", "<!-- END gpu-debug -->"
+# 调试目录是 /work/debug 下一级的 <名称>。01 的下载程序按同样的规则查找各项目的 downloads/list.txt。
+DEBUG_NAME = re.compile(r"[\w+-][\w.+-]{0,99}")
+OWNER = ".gpu-debug-project"  # 记下哪个本机项目在用这个调试目录
 # Both run in the container through `python3 -`; they read only /work and the image's own modules.
 LIST_WORK = r'''
 import os
@@ -81,6 +84,26 @@ def container_path(value, under="/work"):
     return path
 
 
+def debug_name(path):
+    name = path[len("/work/debug/"):] if path.startswith("/work/debug/") else ""
+    return name if DEBUG_NAME.fullmatch(name) and name != "downloads" else None
+
+
+def debug_dir(value, here):
+    path = container_path(value, "/work/debug")
+    need(debug_name(path), "调试目录要用 /work/debug 下一级的目录，例如 /work/debug/proj-a。"
+         "名称只能用文字、数字和 . _ - +，不以 . 开头，也不能是 downloads。")
+    p = remote(f"cat {shlex.quote(path + '/' + OWNER)} 2>/dev/null; exit 0")
+    need(p.returncode == 0, connection_hint(p))
+    owner = p.stdout.strip()
+    if owner and owner != str(here):
+        shown = owner if owner.isprintable() and len(owner) <= 300 else "（内容无法显示）"
+        print(f"{path} 已被本机的另一个项目使用：{shown}\n"
+              "两个项目共用调试目录，日志、补装的包和下载清单会互相覆盖。", file=sys.stderr)
+        need(confirm("仍要使用这个目录吗"), "请换一个调试目录。")
+    return path
+
+
 def connection_hint(p):
     detail = (p.stderr or p.stdout).strip() or f"退出码 {p.returncode}"
     if "Permission denied" in detail:
@@ -109,7 +132,8 @@ def render_block(project, debug, nested):
         lines += [IMPORT, ""]
     lines += ["## 在 gpu_server 上调试本项目", "",
               f"- 本项目在容器中的目录是 `{project}`。每条命令先进入这个目录，例如 `ssh gpu-debug 'cd {project} && ls'`。",
-              f"- 本项目的调试文件放在 `{debug}`。",
+              f"- 本项目的调试文件放在 `{debug}`。通用说明里的 `/work/debug` 都指这个目录，"
+              f"例如补装的包放在 `{debug}/pydeps`，大文件清单写在 `{debug}/downloads/list.txt`。",
               END]
     return "\n".join(lines) + "\n"
 
@@ -213,6 +237,11 @@ def project_wizard():
         if value.isdigit() and 1 <= int(value) <= min(len(dirs), 40):
             value = "/work/" + dirs[int(value) - 1]
         path = container_path(value)
+        if path == "/work":
+            need(confirm("/work 是 gpu_server 挂载进来的整个目录，只适合一个项目独用这个容器。"
+                         "多个项目共用容器时，每个项目要选自己的子目录。确定把整个 /work 作为本项目吗"),
+                 "请填写本项目自己的目录。")
+            return path
         q = shlex.quote(path)
         p = remote(f"test -d {q} && test -r {q} && test -x {q}")
         if p.returncode == 0:
@@ -226,15 +255,13 @@ def project_wizard():
                          "要先切换挂载目录。" + gpu_server_steps("项目目录填本项目在 gpu_server 上的绝对路径")
                          + "\n换目录后，所有调试会话看到的 /work 都会变成新目录。路径填错时直接重新输入。")
 
-    default = f"/work/{here.name}" if here.name in dirs else "/work"
-    project = ask("本项目在容器中的目录，填编号或路径", previous.get("project", default), project_dir)
-    if previous.get("project") == project and "debug" in previous:
-        default = previous["debug"]
-    elif project == "/work/debug" or project.startswith("/work/debug/"):
-        default = project
-    else:
-        default = "/work/debug" + ("" if project == "/work" else "/" + posixpath.basename(project))
-    debug = ask("本项目的调试文件目录", default, lambda v: container_path(v, "/work/debug"))
+    # Without a same-named folder there is no default: pressing Enter must not make the whole /work this project.
+    project = ask("本项目在容器中的目录，填编号或路径",
+                  previous.get("project", f"/work/{here.name}" if here.name in dirs else None), project_dir)
+    candidates = [previous.get("debug")] if previous.get("project") == project else []
+    candidates.append("/work/debug/" + re.sub(r"[^\w.+-]+", "-", here.name).lstrip("."))
+    default = next((c for c in candidates if c and debug_name(c)), None)
+    debug = ask("本项目的调试文件目录（/work/debug 下一级）", default, lambda v: debug_dir(v, here))
     modules = ask("本项目要用的 Python 模块（import 时的名字，如 torch numpy cv2），检查当前镜像里有没有；回车跳过",
                   validate=module_names, optional=True)
     if modules:
@@ -250,7 +277,7 @@ def project_wizard():
                                                    new.splitlines(keepends=True), "原内容", "新内容"))
         need(confirm("\n确认写入吗"), "已结束，未做任何改动。")
     q = shlex.quote(debug)
-    p = remote(f"mkdir -p {q} && test -w {q}")
+    p = remote(f"mkdir -p {q} && test -w {q} && cat > {q}/{OWNER}", data=str(here) + "\n")
     need(p.returncode == 0, f"无法在容器中创建或写入 {debug}，CLAUDE.md 未改动。请 gpu_server 管理员检查 /work/debug 的权限。"
          + ("\n" + (p.stderr or p.stdout).strip() if (p.stderr or p.stdout).strip() else ""))
     if new != old:
