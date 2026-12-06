@@ -950,9 +950,35 @@ print("gpu-debug-python-ok")
         raise SetupError(f"镜像 {image[7:19]} 的 Python 预检未通过。\n{detail}")
 
 
-def select_container(s, image, uid):
+def container_signature(s, image, uid):
     # An exact immutable image ID plus launch options identify our own reusable container.
-    signature = hashlib.sha256(json.dumps(container_args(s, image, uid, ""), ensure_ascii=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(container_args(s, image, uid, ""), ensure_ascii=True).encode()).hexdigest()
+
+
+def settle_container_name(s, image, uid):
+    """Before the tunnel pauses, pick an earlier container made for these settings, or a name no container uses."""
+    rows = run([*DOCKER, "container", "ls", "-a", "--filter", "label=" + LABEL,
+                "--format", '{{.Names}}\t{{.Label "' + LABEL + '"}}']).stdout.splitlines()
+    ours = dict(row.split("\t", 1) for row in rows if "\t" in row)
+    for name in (s["container"], *sorted(ours)):
+        if ours.get(name) == container_signature(dict(s, container=name), image, uid):
+            if name != s["container"]:
+                print(f"之前按这套配置创建的容器 {name} 仍在，本次直接复用它。")
+                s["container"] = name
+            return
+    names = set(run([*DOCKER, "container", "ls", "-a", "--format", "{{.Names}}"]).stdout.split())
+    if s["container"] not in names:
+        return
+    base = re.sub(r"-[0-9]+$", "", s["container"])[:90]
+    number = 2
+    while f"{base}-{number}" in names:
+        number += 1
+    print(f"容器 {s['container']} 属于另一套配置，保留不动。本次新建容器 {base}-{number}。")
+    s["container"] = f"{base}-{number}"
+
+
+def select_container(s, image, uid):
+    signature = container_signature(s, image, uid)
     names = run([*DOCKER, "container", "ls", "-a", "--format", "{{.Names}}"]).stdout.splitlines()
     if s["container"] in names:
         obj = json.loads(run([*DOCKER, "container", "inspect", s["container"]]).stdout)[0]
@@ -1015,8 +1041,11 @@ def audit():
 def status():
     root()
     for unit in (SSH_UNIT, UP_UNIT):
-        p = run(["systemctl", "status", unit, "--no-pager", "--lines=4"], check=False)
+        p = run(["systemctl", "status", unit, "--no-pager", "--lines=" + ("0" if unit == UP_UNIT else "4")], check=False)
         print(p.stdout or p.stderr)
+    # systemctl status may show only systemd's own last line; ssh's own lines say why an attempt failed.
+    p = run(["journalctl", "-u", UP_UNIT, "-n", "10", "--no-pager"], check=False)
+    print("隧道最近的日志：\n" + (p.stdout or p.stderr))
     print(run(["ss", "-lnt", "sport", "=", ":22110"]).stdout)
     pin = (original(PIN) or "").splitlines()
     if len(pin) == 3:
@@ -1064,6 +1093,7 @@ def publish_gpu(material, reply, s):
     agree_replacement(SITE / "authorized_keys", auth, "调试入口的授权公钥")
     uid = f"{u.pw_uid}:{u.pw_gid}"
     check_image_python(s, image, uid)
+    settle_container_name(s, image, uid)
     if running(UP_UNIT):
         print("已有隧道正在提供服务。以下复核及重新发布会短暂断开该隧道，容器内文件保留。")
         need(confirm("现在暂停旧隧道并重新发布吗"), "可在维护窗口重试。")
@@ -1124,13 +1154,17 @@ def publish_gpu(material, reply, s):
     report_leftovers(cid)
 
 
-def gpu_settings(reply, previous):
-    entry = previous.get("jump", "")
-    if entry and previous.get("jump_port", "22") != "22":
-        entry += ":" + previous["jump_port"]
-    jump, jump_port = ask("gpu_server 访问 jumper 的 GA 地址，端口不是 22 时填 地址:端口", entry or None, endpoint)
+def gpu_settings(reply, previous, change=False):
     s = dict(previous)
-    s.update(jump=jump, jump_port=jump_port, relay=reply["address"], relay_port=reply["port"])
+    if change:
+        print("\n只更换项目目录、镜像和 GPU，连接与资源配置沿用上次。不换的项直接回车。")
+    else:
+        entry = previous.get("jump", "")
+        if entry and previous.get("jump_port", "22") != "22":
+            entry += ":" + previous["jump_port"]
+        jump, jump_port = ask("gpu_server 访问 jumper 的 GA 地址，端口不是 22 时填 地址:端口", entry or None, endpoint)
+        s.update(jump=jump, jump_port=jump_port)
+    s.update(relay=reply["address"], relay_port=reply["port"])
     s["work"] = ask("要挂到 /work 的现有项目目录（绝对路径）", s.get("work"), project_path)
     s["image"] = choose_local("Docker 镜像", local_images, s.get("image"),
                               "没有可选的本地镜像。可在另一个终端导入或构建项目镜像，再回到这里刷新。")
@@ -1142,6 +1176,8 @@ def gpu_settings(reply, previous):
                ("pids", "进程数上限", "512", pid_limit)]
     for key, _, default, _ in options:
         s.setdefault(key, default)
+    if change:
+        return s
     print(f"容器 {s['container']}，CPU {s['cpus']}，内存 {s['mem']}，共享内存 {s['shm']}，进程 {s['pids']}。")
     if confirm("需要修改上述容器名或资源配置吗"):
         for key, label, _, validator in options:
@@ -1164,7 +1200,7 @@ def report_leftovers(cid):
         print("确认不再需要后，可在本机执行：sudo docker rm -f " + " ".join(names))
 
 
-def setup_gpu(saved=None, reuse=False):
+def setup_gpu(saved=None, reuse=False, change=False):
     with locked(LOCK):
         need(bool(run(["nvidia-smi", "-L"]).stdout.strip()), "本机未检测到 NVIDIA GPU，请核对执行位置和驱动。")
         run([*DOCKER, "version"])
@@ -1186,7 +1222,7 @@ def setup_gpu(saved=None, reuse=False):
             reply = receive("MODEL_SERVER1", "model_server", instance)
         settings = dict(saved or {})
         while True:
-            settings = gpu_settings(reply, settings)
+            settings = gpu_settings(reply, settings, change)
             try:
                 publish_gpu(material, reply, settings)
             except (SetupError, OSError, subprocess.SubprocessError) as exc:
@@ -1195,7 +1231,11 @@ def setup_gpu(saved=None, reuse=False):
                 if answer == "q":
                     raise SetupError("已退出本次部署。") from None
                 continue
-            print("\ngpu_server 本地配置完成。回到 model_server 窗口按回车，验收实际连接和 GPU。", flush=True)
+            if reuse:
+                print("\ngpu_server 本地配置完成。到 model_server 验收：已打开的验收窗口直接按回车；没有打开时，"
+                      "运行 sudo python3 -I 03_model_server.py，选择调试用户后选 2。", flush=True)
+            else:
+                print("\ngpu_server 本地配置完成。回到 model_server 窗口按回车，验收实际连接和 GPU。", flush=True)
             while True:
                 try:
                     answer = input("model_server 验收成功后回车结束。如需查看隧道状态输入 s，重新填写连接或容器参数输入 r > ").strip().lower()
@@ -1216,12 +1256,13 @@ def gpu_wizard():
     if not saved:
         setup_gpu()
         return
-    print("检测到已有配置。1 重新配对安装　2 使用上次授权启动　3 查看状态　4 复查位置线索　5 暂停隧道")
-    action = ask("选择操作", "1", validate=lambda v: menu_choice(v, "12345"))
+    print("检测到已有配置。1 重新配对安装　2 使用上次授权启动　3 查看状态　4 复查位置线索　5 暂停隧道\n"
+          "　　　　　　　　6 更换镜像、GPU 或项目目录（不需要重新配对）")
+    action = ask("选择操作", "1", validate=lambda v: menu_choice(v, "123456"))
     if action == "1":
         setup_gpu(saved)
-    elif action == "2":
-        setup_gpu(saved, reuse=True)
+    elif action in ("2", "6"):
+        setup_gpu(saved, reuse=True, change=action == "6")
     else:
         {"3": status, "4": audit, "5": pause}[action]()
 
