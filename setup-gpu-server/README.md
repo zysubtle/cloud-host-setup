@@ -19,7 +19,7 @@
 
 ## 部署前准备
 
-- **三台服务器**使用 Ubuntu 24.04、Python 3、OpenSSH、systemd 和 sudo。`jumper` 和 `model_server` 的 SSH 服务需启用 Ed25519 主机密钥，并使用 Ubuntu 默认的 `UsePAM yes`。如已有 SSH 账号准入名单，请在 `jumper` 上允许 `dbg-hop`，在 `model_server` 上允许 `dbg-relay`。
+- **三台服务器**使用 Ubuntu 24.04、Python 3、OpenSSH、systemd 和 sudo。`jumper` 和 `model_server` 的 SSH 服务需启用 Ed25519 主机密钥，并使用 Ubuntu 默认的 `UsePAM yes`。如已配置 SSH 账号准入名单（`AllowUsers`、`AllowGroups`），需要放行专用账号：`jumper` 上放行 `dbg-hop`，经 GA 进来的来源地址不固定，可以不限地址；`model_server` 上放行来自 `jumper` 内网地址的 `dbg-relay`。建议写在单独的 `/etc/ssh/sshd_config.d/10-gpu-debug-allow.conf` 中，不必改动原有名单，多个文件中的 `AllowUsers` 会合并生效。名单缺少专用账号时，脚本会停下并给出要添加的那一行。
 - **网络**需要两个目标地址。第一个是 `gpu_server` 可以访问的 `jumper` GA 地址，第二个是 `jumper` 可以访问的 `model_server` 内网地址。两端的 SSH TCP 端口默认均为 `22`。调试入口分别绑定在 `model_server` 的 `127.0.0.1:22022` 和 `gpu_server` 的 `127.0.0.1:22110`。GA 地址指 `gpu_server` 访问 `jumper` 时使用的入口，例如云厂商全球加速（Global Accelerator）分配的地址；能直连时填 `jumper` 的地址即可。脚本只支持 IPv4，请填写 IPv4 地址或能解析为 IPv4 的 DNS 名称。
 - **`gpu_server`** 需要 NVIDIA 驱动、支持 `bind-recursive=disabled` 的 rootful Docker、NVIDIA Container Toolkit 和已下载的项目镜像。镜像需包含 `/bin/sh`、`/bin/sleep`、`cat` 和 `env`。容器里的普通用户必须能从默认 `PATH` 运行 `python3`（3.9 或更高版本）并导入 `ctypes`。容器离线运行，请将项目依赖装进镜像。用 `nvidia-smi -L` 查看设备，用 `sudo docker image ls` 查看本地镜像。
 
@@ -65,6 +65,33 @@ ssh gpu-debug 'pwd'     # 预期输出 /work
 
 > 请通过 `ssh gpu-debug` 查看 `/work` 下的项目和真实输入，运行程序，读取错误日志。把调试改动和日志放到 `/work/debug`。
 
+**用 Claude Code 调试。**
+
+- 验收通过后，脚本会为调试用户生成 `~/gpu-work/CLAUDE.md`。内容包括容器环境、镜像里实际可用的工具、“改动只放 `/work/debug`”的规则，以及写文件、跑长任务的写法。文件已存在时不会覆盖你的改动；没改过的文件会在镜像变化后更新工具列表。
+- 在 `model_server` 上执行 `cd ~/gpu-work && claude` 即可开始。
+- Claude Code 执行 `ssh gpu-debug` 时默认逐条请你确认。在确认弹窗中选择“不再询问”只对当前目录生效。要让所有项目都免确认，在用户级的 `~/.claude/settings.json` 的 `permissions.allow` 中加入 `Bash(ssh gpu-debug:*)`。
+- 免确认之前，先确认调试账号在 `/work` 中只能写 `/work/debug`：执行 `ssh gpu-debug 'find /work -xdev -writable ! -path "/work/debug*" | head'`，没有输出才说明满足。
+
+**在其他项目中使用。** 新项目的目录在 `model_server` 上任选。把 [`04_project.py`](./04_project.py) 也放到 `model_server` 上调试用户能读取的位置。进入项目目录后，以调试用户身份运行，不加 `sudo`：
+
+```bash
+mkdir -p ~/projects/demo && cd ~/projects/demo   # 已有项目直接进入它的目录
+python3 -I /path/to/04_project.py                 # 换成脚本的实际路径
+```
+
+脚本依次完成以下几步，任何一步输入 `q` 都可以结束，确认前不做改动：
+
+- 列出容器 `/work` 下的目录，请你选择本项目在容器中的位置，并确认调试账号能读取。项目代码要由 Claude 从头写时，可以填 `/work/debug` 下的新目录，脚本会新建它。
+- 确定调试文件目录，默认是 `/work/debug/项目名`。
+- 可选：填写项目要用的 Python 模块（`import` 时的名字），检查当前镜像里有没有。
+- 在项目的 `CLAUDE.md` 开头写入一段带标记的说明：引用 `~/gpu-work/CLAUDE.md`，再写明本项目在容器中的目录和调试文件目录。写入前显示改动并请你确认，已有内容保留。重跑脚本只更新两行标记之间的内容，运行方式、数据位置等说明写在标记之外。
+
+镜像和挂载目录只能由管理员在 `gpu_server` 上更换。这是隔离设计的一部分：`model_server` 上的调试端无法改动宿主机。项目不在 `/work` 下，或镜像缺少所需模块时，脚本会给出 `gpu_server` 上的操作步骤，即下文“更换镜像、GPU 或项目目录”。
+
+- 手动编写时，`@~/gpu-work/CLAUDE.md` 要单独占一行，不能放在反引号或代码块里，否则不生效。如果 Claude Code 询问是否允许引用项目以外的文件，选允许。
+- `~/gpu-work` 要保留。删掉后，所有引用它的项目都会失去通用说明。项目目录放在 `~/gpu-work` 之下时不需要引用，Claude Code 会自动读入上级目录的 `CLAUDE.md`。
+- 同一时间只能挂载一个目录。如果多个项目都在同一个上层目录下，也可以直接挂载这个上层目录，代价是：上层目录中的全部内容都对调试端可见；上层目录下如果挂着另一块磁盘，那部分在容器中看不到。
+
 `gpu_server` 上选定的项目目录整体挂载到 `/work`。例如选择 `/data/project` 后，`/data/project/data` 在容器中就是 `/work/data`。`/work/debug` 用于保存修改、日志和结果。已有文件沿用宿主机权限，请让 `dbg-run` 能读取输入并遍历目录。如果 `debug/` 已存在，也要确认该账号能写入。源目录下的嵌套挂载会被排除，数据在独立磁盘上时，可直接选该盘上的项目目录。
 
 **使用须知。**
@@ -86,16 +113,41 @@ ssh gpu-debug 'pwd'     # 预期输出 /work
 | 场景 | 操作 |
 |---|---|
 | 已用旧版安装，希望使用新的角色名 | 把新脚本放到各自服务器上。在 `gpu_server` 运行新脚本，选 `2` 使用上次授权启动。脚本按原配置核对两个角色的主机公钥，并用新别名写入 SSH 配置。已有隧道正在运行时，重新发布会短暂断开连接。 |
-| 更换镜像或 GPU | 在 `gpu_server` 重跑脚本，选 `2`，然后从对应列表选择新项。原容器仍在时，在修改容器名的提示输入 `y`，为新配置取一个未使用的容器名。沿用同一项目目录即可继续使用 `/work` 下的文件。 |
-| `model_server` 提示 `22022` 尚未监听 | 在仍打开的 `gpu_server` 窗口输入 `s` 查看隧道状态。核对 `gpu_server` 到 `jumper` GA 端口、`jumper` 到 `model_server` 内网 SSH 端口的连接。修正后回到 `model_server` 原窗口按回车重试。 |
+| 更换镜像、GPU 或项目目录 | 不需要重新配对。在 `gpu_server` 运行脚本选 `6`，完整步骤见下文“更换镜像、GPU 或项目目录”。 |
+| `model_server` 提示 `22022` 尚未监听 | 在仍打开的 `gpu_server` 窗口输入 `s`，查看隧道状态和最近的日志，再按下面两行判断问题出在哪一跳。日志里是连接 GA 超时或被拒时，核对 `gpu_server` 到 `jumper` GA 端口的连接。修正后不用重跑脚本，隧道每 15 秒自动重连，回到 `model_server` 原窗口按回车重试。 |
+| 隧道日志显示 `dbg-hop@…: Permission denied (publickey)` | `jumper` 拒绝了 `dbg-hop`。在 `jumper` 执行 `sudo journalctl -u ssh --since -15min \| grep dbg-hop`，看到 `not allowed because not listed in AllowUsers` 时，按“部署前准备”放行。显示的是 `dbg-relay@…` 时，同样在 `model_server` 上处理。 |
+| 隧道日志显示 `Connection to UNKNOWN port 65535 timed out` | `jumper` 转发不到 `model_server`。最常见的原因是配对时在 `jumper` 上填错了 `model_server` 地址，在 `jumper` 执行 `sudo grep -o 'permitopen="[^"]*"' /etc/ssh/dbg-keys/dbg-hop` 核对。地址不对时，按首次安装的顺序重新配对，在 `jumper` 上填入正确地址；`gpu_server` 窗口里输入 `r` 改不了这个地址。地址正确时，检查 `jumper` 到 `model_server` 22 端口的防火墙。 |
 | `/work/debug` 写入失败，或真实文件无法读取 | 在 `gpu_server` 检查项目目录和 `dbg-run` 的读写权限，修正后在原窗口重试。 |
-| 暂停、恢复或查看状态 | 在 `gpu_server` 重新运行同一脚本。选 `5` 暂停隧道，选 `2` 用上次授权启动，选 `3` 查看状态，选 `4` 复查位置线索。 |
+| 暂停、恢复或查看状态 | 在 `gpu_server` 重新运行同一脚本。选 `5` 暂停隧道，选 `2` 用上次授权启动，选 `3` 查看状态，选 `4` 复查位置线索，选 `6` 更换镜像、GPU 或项目目录。 |
 | 重新验收或解锁调试密钥 | 在 `model_server` 重新运行同一脚本，选择原普通用户，再选 `2`。 |
 | 为已有部署补上断线自动恢复 | 新版在 `jumper` 和 `model_server` 的 sshd 规则中加入了会话保活，网络中断后约 2 分钟内清理失效会话。把新脚本放到这两台机器：在 `jumper` 运行 `02_jumper.py` 选 `2`，沿用已有授权更新规则；在 `model_server` 运行 `03_model_server.py`，选择原普通用户后选 `3`。`gpu_server` 不需要改动。新规则只对之后建立的连接生效；要让正在运行的隧道立即用上，在 `gpu_server` 执行 `sudo systemctl restart dbg-gpu-uplink`，连接会短暂中断后自动恢复。 |
 | `model_server` 上 `22022` 在监听，但 `ssh gpu-debug` 超时（提示 `banner exchange`） | 网络中断后，旧会话可能仍占着端口，新隧道无法接管。在 `gpu_server` 执行 `sudo journalctl -u dbg-gpu-uplink -n 20`，如果看到 `remote port forwarding failed`，就在 `model_server` 执行 `sudo pkill -u dbg-relay`，隧道约 15 秒后自动重连。更新到新版规则后，这类会话会被自动清理。 |
 | `ssh gpu-debug` 提示 `Permission denied (publickey)`，`model_server` 刚重启过 | 调试密钥设了口令，专用 agent 已随重启退出。在 `model_server` 重新运行 `03_model_server.py`，选择原普通用户，再选 `2` 解锁。 |
-| 换镜像或 GPU 后旧容器仍在运行 | 新配置发布完成时，脚本会列出本脚本之前创建的容器，它们已不再接受调试命令。确认不再需要后，在 `gpu_server` 执行 `sudo docker rm -f 旧容器名`。`/work` 中的项目文件不受影响。 |
+| 更换后旧容器仍在运行 | 见下文“更换镜像、GPU 或项目目录”第 4 步。 |
 | 位置核查一直命中 | 输出只显示类别，不显示内容。先在 `gpu_server` 本机核对该类别的内容；命中的是与位置无关的通用文本时，改用更具体的核查词，规则见“核查词怎么填”。 |
+
+### 更换镜像、GPU 或项目目录
+
+不需要重新配对，`jumper` 和 `model_server` 的配置也不用改。容器同一时间只挂载一个项目目录。换目录后，所有调试会话看到的 `/work` 都会变成新目录。
+
+**1. 准备镜像。** 把新镜像放到 `gpu_server` 本地：能联网时执行 `sudo docker pull 镜像:标签`，离线时按下文“离线导入”操作。镜像要求见“部署前准备”。只换 GPU 或项目目录时跳过这一步。
+
+**2. 重新发布。** 在 `gpu_server` 运行 `sudo python3 -I 01_gpu_server.py`，选 `6`。连接和资源配置沿用上次，只问下面几项。
+
+| 提示 | 如何填写 |
+|---|---|
+| 项目目录 | 不换时回车沿用，`/work` 下的文件和 `/work/debug` 都会保留。换项目时填新目录的绝对路径，脚本会在新目录下建 `debug/`，原目录中的文件留在原处。 |
+| Docker 镜像、GPU 设备 | 输入新选项左侧的编号，不换的一项回车沿用。刚导入的镜像不在列表里时，输入 `r` 刷新。 |
+| 现在暂停旧隧道并重新发布吗 | 输入 `y`。从这里到发布完成，`model_server` 上的调试连接会中断。 |
+| 位置核查词 | 照常输入。 |
+
+容器名由脚本自动处理。新配置会用一个未被占用的新容器名，例如 `dbg-gpu-debug-2`，原容器保留不动；切回以前用过的配置时，会直接复用当时的容器。还要修改 GA 地址、容器名或资源上限时，改选 `2`，按提示逐项填写。
+
+脚本先用临时容器检查新镜像中的 `python3`，通过后才暂停隧道。检查不通过时，现有连接不受影响，处理方法见“镜像中找不到 python3”。如果暂停隧道后放弃发布，隧道会一直处于暂停状态。这时再运行一次脚本选 `6`，所有提示都回车：脚本保存的仍是上次成功发布的配置，会直接复用原容器，恢复原状。
+
+**3. 验收。** 在 `model_server` 运行 `sudo python3 -I 03_model_server.py`，选择原普通用户后选 `2`。`~/gpu-work/CLAUDE.md` 没改过时，会按新镜像更新其中的工具列表；改过时，会提示该行应改成的内容。换了项目目录时，再到相关项目的目录重跑 `04_project.py`，更新 `CLAUDE.md` 中容器内的目录。验收后新开 Claude Code 会话，已经打开的会话仍按旧说明工作。
+
+**4. 处理原容器。** 发布完成时，脚本会列出原容器。原容器不再接受调试命令，但其中已经启动的任务会继续运行，新旧容器用同一张 GPU 时还会占用这张卡。先在 `gpu_server` 执行 `sudo docker exec 原容器名 ps -eo pid,etime,args`，确认没有要保留的任务，再执行 `sudo docker rm -f 原容器名`。删除容器不影响 `/work` 中的文件。如果以后可能切回原来的配置，可以先不删：切回时按第 2 步选回原来的镜像、GPU 和项目目录，脚本会自动复用原容器。
 
 ### 镜像中找不到 python3
 
@@ -146,6 +198,7 @@ sudo userdel dbg-run
 
 ```bash
 sudo sed -i '/^# BEGIN gpu-debug dbg-hop$/,/^# END gpu-debug dbg-hop$/d' /etc/ssh/sshd_config
+sudo rm -f /etc/ssh/sshd_config.d/10-gpu-debug-allow.conf   # 为准入名单添加的放行规则，没有时忽略
 sudo sshd -t && sudo systemctl try-reload-or-restart ssh.service
 sudo pkill -u dbg-hop || true
 sudo rm -f /etc/ssh/dbg-keys/dbg-hop
@@ -164,4 +217,4 @@ rm -rf ~/.ssh/id_ed25519_dbg_gpu ~/.ssh/id_ed25519_dbg_gpu.pub ~/.ssh/known_host
   ~/.ssh/gpu-debug-agent ~/.ssh/.gpu-debug-setup.lock
 ```
 
-`~/.ssh/config.before-gpu-debug` 是首次修改前的备份，确认不再需要后可以删除。
+`~/.ssh/config.before-gpu-debug` 是首次修改前的备份，确认不再需要后可以删除。`~/gpu-work` 是脚本生成的 Claude Code 说明目录，里面如果有你自己的文件，先备份再删除。各项目 `CLAUDE.md` 中 `<!-- BEGIN gpu-debug -->` 与 `<!-- END gpu-debug -->` 之间的内容由 `04_project.py` 写入，可以连同这两行标记一起删除。
