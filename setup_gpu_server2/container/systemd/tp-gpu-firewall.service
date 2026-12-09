@@ -1,0 +1,13 @@
+# 由 tp-gpu-firewall.timer 每分鐘執行一次：防火牆規則被刪除或改動時重新套用，再檢查容器設定。
+# 任何一步失敗就停止所有 tp-gpu 容器：寧可停機，也不在沒有防火牆或設定不對的情況下執行。
+[Unit]
+Description=tp-gpu firewall and container check
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/tp-gpu/build
+ExecStart=/bin/sh /srv/tp-gpu/build/firewall.sh apply
+ExecStart=/usr/bin/python3 -I /srv/tp-gpu/build/check-containers.py --stop
+ExecStopPost=/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || { systemctl --no-block stop tp-gpu.service; /usr/bin/docker compose stop; }'
+TimeoutStartSec=300

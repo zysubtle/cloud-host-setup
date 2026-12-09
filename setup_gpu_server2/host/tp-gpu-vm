@@ -1,0 +1,17 @@
+#!/bin/sh
+# libvirt 的 hook：放在 /etc/libvirt/hooks/qemu.d/tp-gpu-vm（root 擁有，權限 755）。
+# 每台 VM 啟動、還原、遷移，以及 libvirtd 重新連上執行中的 VM 時，libvirt 都會呼叫它。
+# 結束碼不是 0 時，libvirt 不會啟動那台 VM（重新連上時會把它關掉）。實際的檢查在 /srv/tp-vm/tp-vm-check.py：
+#   - tp-gpu-vm：檢查不通過，或檢查程式不在、出錯，都不啟動（寧可不啟動）。
+#   - 其他 VM：只有確定接到 tp-vm 網路（檢查程式的結束碼 3）才擋下；檢查程式出錯不影響其他 VM。
+#     （每分鐘的 tp-vm-guard 也會檢查 tpvm0 上有沒有別的 VM。）
+# 第一次放好這個檔案後要重新啟動 libvirtd（sudo systemctl restart libvirtd），libvirt 才會用它。
+/usr/bin/python3 -I /srv/tp-vm/tp-vm-check.py hook "$@"
+rc=$?
+if [ "${1:-}" = tp-gpu-vm ]; then
+  exit "$rc"
+fi
+if [ "$rc" -eq 3 ]; then
+  exit 1
+fi
+exit 0

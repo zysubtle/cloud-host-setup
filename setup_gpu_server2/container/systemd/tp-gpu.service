@@ -1,0 +1,21 @@
+# 啟動 tp-gpu 容器：先套用防火牆，成功了才啟動容器；容器啟動後執行 check-containers.py 檢查設定。
+# 任何一步失敗（防火牆、啟動、檢查不通過），ExecStopPost 都會停止容器。
+# compose.yaml 的 restart 是 "no"，所以開機時 Docker 不會自己先把容器啟動。
+# 路徑假設設定包放在 /srv/tp-gpu/build；放在別處，這個檔案和 tp-gpu-firewall.service 都要改。
+[Unit]
+Description=tp-gpu GPU containers (firewall first)
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/srv/tp-gpu/build
+ExecStartPre=/bin/sh /srv/tp-gpu/build/firewall.sh apply
+ExecStart=/usr/bin/docker compose up -d
+ExecStartPost=/usr/bin/python3 -I /srv/tp-gpu/build/check-containers.py --stop
+ExecStopPost=/usr/bin/docker compose stop
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+<!-- tp-gpu-vm 專用的隔離網路：只有主機（172.31.251.1）和 VM（172.31.251.2）兩個位址。
+     沒有 <forward>：libvirt 不做 NAT、不轉送。沒有 DHCP、DNS：VM 的位址由 cloud-init 設成固定的。
+     建立：sudo virsh net-define tp-vm-network.xml && sudo virsh net-autostart tp-vm && sudo virsh net-start tp-vm -->
+<network>
+  <name>tp-vm</name>
+  <bridge name='tpvm0' stp='off' delay='0'/>
+  <dns enable='no'/>
+  <ip address='172.31.251.1' netmask='255.255.255.252'/>
+</network>

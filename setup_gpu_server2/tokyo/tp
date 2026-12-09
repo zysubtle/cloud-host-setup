@@ -1,0 +1,632 @@
+#!/bin/sh
+# tp：把目前的專案同步到臺北 GPU 容器，並在那裡執行指令。給人用，也給 Claude Code 用。
+# 裝在東京 Claude Code 伺服器上（install-tp.py）：經東京跳板上你的入口（跳板的通道服務經臺北 Switch 轉送）連到容器。
+# 說明：tp help
+#
+# 環境變數（通常不用設）：
+#   TP_HOST     ssh 主機別名，預設 tp-gpu（install-tp.py 寫在 ~/.ssh/tp-gpu.conf）
+#   TP_BASE     容器裡放專案的目錄，預設 /workspace
+#   TP_PROJECT  容器裡的專案資料夾名稱（一般用專案根目錄的 .tp-project 檔指定）
+#   TP_SSH      ssh 指令，預設 ssh
+
+set -u
+
+TP_HOST=${TP_HOST:-tp-gpu}
+TP_BASE=${TP_BASE:-/workspace}
+TP_SSH=${TP_SSH:-ssh}
+CMD=${1:-}
+MOVED=
+BIG_KB=1048576          # tp pull 超過 1 GB 要加 --big
+
+die() { printf 'tp: %s\n' "$*" >&2; exit 2; }
+
+# 把字串包成單引號，安全地交給遠端 shell
+q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+# 只含英數字、非 ASCII 字元（中日文）和 . _ - + @ = , : / 時成立
+plain() {
+  rest=$(printf '%s' "$1" | LC_ALL=C tr -d 'A-Za-z0-9._+@=,:/\200-\377-')
+  [ -z "$rest" ]
+}
+
+# 執行遠端指令（參數要先用 q 包好）。ssh 連不上（結束碼 255）時提示 tp up。
+remote() {
+  $TP_SSH "$TP_HOST" "$@"
+  st=$?
+  if [ "$st" -eq 255 ]; then
+    printf 'tp: 連不上 %s（結束碼 255）。執行 tp up 重新連線後再試；tp up 也失敗時會逐站檢查，指出卡在哪裡。\n' "$TP_HOST" >&2
+  fi
+  return "$st"
+}
+
+# 不需要標準輸入的遠端指令（免得把要給 tp run 的輸入吃掉）
+remote_n() { remote "$@" </dev/null; }
+
+# 接在遠端指令後面：指令自己的結束碼 255 改成 254，255 只用來表示 ssh 連不上
+NO255='st=$?; if [ "$st" -eq 255 ]; then echo "tp: 指令的結束碼是 255，回報成 254（tp 用 255 表示連不上）" >&2; exit 254; fi; exit "$st"'
+
+# 逐站檢查（tp up 失敗時）：每一站用 ssh -W 連到下一站，收到對方的 SSH 版本字串就表示這一站正常。
+# 用 LogLevel=INFO 才看得到「轉送被拒絕」的原因（設定檔裡各站是 ERROR，平常不顯示）。
+TO=
+UPTO=
+if command -v timeout >/dev/null 2>&1; then TO='timeout 30'; UPTO='timeout 20'; fi
+check_route() {
+  chain=
+  t=$TP_HOST
+  n=0
+  while [ "$n" -lt 9 ]; do
+    pj=$($TP_SSH -G "$t" 2>/dev/null | awk '$1 == "proxyjump" { print $2; exit }')
+    case $pj in ''|none) break ;; *,*) echo "  （ProxyJump 有多站寫在同一行，無法逐站檢查）"; return ;; esac
+    chain="$pj $chain"
+    t=$pj
+    n=$((n + 1))
+  done
+  set -- $chain "$TP_HOST"
+  i=1
+  while [ $# -ge 2 ]; do
+    hop=$1
+    case $hop in tp-hop1) who=東京管理員 ;; *) who=管理這一站的人 ;; esac
+    next=$($TP_SSH -G "$2" 2>/dev/null | awk '$1 == "hostname" { h = $2 } $1 == "port" { p = $2 } END { print h ":" p }')
+    # 東京跳板的目的地是跳板上你的入口（127.0.0.1:<入口埠>，在跳板上解讀）：跳板的通道服務再經臺北 Switch 轉到你的容器
+    # （Switch 的位址只在跳板上）
+    case $hop in tp-hop1) label="你在東京跳板上的入口（$next）" ;; *) label=$next ;; esac
+    err=$(mktemp "${TMPDIR:-/tmp}/tp-err.XXXXXX")
+    got=$($TO $TP_SSH -o ControlMaster=no -o ControlPath=none -o LogLevel=INFO -W "$next" "$hop" </dev/null 2>"$err" | head -c 4)
+    if [ "$got" = SSH- ]; then
+      echo "  ✓ 第 $i 站 ${hop}：可以轉到 $label"
+      rm -f "$err"
+    else
+      why=$(grep -v -e '^Warning: Permanently added' -e '^$' "$err" | tail -n 3 | tr '\n' ' ')
+      rm -f "$err"
+      echo "  ✗ 第 $i 站 ${hop}：轉不到 ${label}。${why:-ssh 沒有說原因。}${why:+ssh 的訊息：$why}"
+      case $hop:$why in
+        tp-hop1:*'connect failed'*) echo "    → 你的入口沒有在等連線：你在東京跳板上的通道沒有在執行，或連不上臺北 Switch。請東京管理員在跳板上執行 tokyo-admin.py，選「檢查設定」（會指出原因）" ;;
+        tp-hop1:) echo "    → 你的通道收下了連線，但臺北那邊沒有回應：臺北 Switch 不肯轉送，或連不到你的容器（VPN、GPU 伺服器、VM、容器）。請東京管理員在跳板上執行 tokyo-admin.py，選「檢查設定」（會指出是哪一段）" ;;
+        tp-hop1:*'administratively prohibited'*) echo "    → 東京跳板登記的入口不是 ${next}：請東京管理員再給你一次連線碼，執行 python3 /opt/tp-gpu/install-tp.py 貼上" ;;
+        *:) echo "    → 第 $i 站沒有轉到 ${label}，也沒有說原因（請${who}檢查）" ;;
+        *'Permission denied'*|*'Too many authentication failures'*) echo "    → 第 $i 站還沒登記你的金鑰，或登記的不是這把（~/.ssh/tp_gpu_ed25519.pub）：請${who}核對" ;;
+        *'administratively prohibited'*) echo "    → 第 $i 站登記的目的地不是 ${next}（請${who}核對你的登記）" ;;
+        *'connect failed'*) echo "    → 第 $i 站連不到 ${next}：下一站沒開，或兩站之間的網路、防火牆不通" ;;
+        *'Host key verification failed'*|*'REMOTE HOST IDENTIFICATION'*) echo "    → 第 $i 站的主機金鑰和設定碼裡的不同：先問${who}是否換過金鑰，不要自己刪 known_hosts" ;;
+        *'timed out'*|*'Connection refused'*|*'No route'*|*'Could not resolve'*) echo "    → 網路連不到這一站，或它的 SSH 沒開" ;;
+        *'stdio forwarding failed'*) echo "    → 第 $i 站不肯或無法轉到 ${next}（登記的目的地不對，或連不到下一站）" ;;
+      esac
+      return
+    fi
+    shift
+    i=$((i + 1))
+  done
+  err=$(mktemp "${TMPDIR:-/tmp}/tp-err.XXXXXX")
+  $TO $TP_SSH -o ControlMaster=no -o ControlPath=none "$TP_HOST" true </dev/null 2>"$err"
+  st=$?
+  why=$(grep -v -e '^Warning: Permanently added' -e '^$' "$err" | tail -n 3 | tr '\n' ' ')
+  rm -f "$err"
+  if [ "$st" -eq 0 ]; then
+    echo "  ✓ 容器可以登入（剛才可能只是暫時斷線，請再執行一次 tp up）"
+  else
+    echo "  ✗ 路線都正常，但容器不讓你登入。${why:+ssh 的訊息：$why}"
+    case $why in
+      *'Permission denied'*|*'Too many authentication failures'*) echo "    → 容器的 authorized_keys 還沒放你的公開金鑰，或帳號不對（請東京管理員向臺北 IT 核對）" ;;
+      *'Host key verification failed'*|*'REMOTE HOST IDENTIFICATION'*) echo "    → 經你的入口收到的主機金鑰不是你的容器的，所以沒有連線：可能容器重建過，或入口接到了別的地方。請東京管理員在跳板上選「檢查設定」；容器重建過的話，東京管理員會給你新的連線碼，執行 python3 /opt/tp-gpu/install-tp.py 貼上。不要自己刪 known_hosts" ;;
+    esac
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+tp：在臺北 GPU 容器執行指令（會先把目前的專案同步過去）
+
+  tp up                   建立連線，或確認連線還能用（沒有回應就重新連線）；連不上時逐站檢查。
+                          之後的 tp 指令共用這條連線，8 小時沒用會自動關閉
+  tp info                 列出會同步哪個資料夾、多少檔案、多大、最大的檔案和像是機密的檔案（不傳檔案）
+  tp sync [--moved]       只同步，不執行。新的專案要先 tp sync 一次，其他指令才能用
+  tp run  <指令>          同步後執行，等它跑完（適合 1 分鐘內結束的指令）
+  tp bg   <名稱> <指令>   同步後在背景執行（訓練等長任務），斷線也會繼續跑
+  tp log  <名稱> [行數]   看背景任務最後幾行輸出（預設 40 行；進度條只留最後的狀態）
+  tp ps                   列出這個專案的背景任務和 GPU 使用量（GPU 是所有同事共用的）
+  tp kill <名稱>          停止背景任務（先請它結束，30 秒後還在就強制停止）
+  tp pull [--big] [路徑]  把容器裡的結果拉回這裡（預設 outputs；超過 1 GB 要加 --big）
+  tp push <路徑>          把不會自動同步的資料夾（例如 data）傳到容器
+  tp prune [--yes]        列出容器裡多出來的檔案（這裡刪掉或改名後留下的舊檔）；加 --yes 才刪除
+  tp sh   [指令]          不同步，直接在容器的專案目錄開 shell 或執行指令
+  tp down                 關閉連線
+
+注意：
+- 指令整段交給遠端 bash 解讀（和 ssh 一樣）。有引號、&&、管線時請整段加引號，
+  例如：tp run "python train.py --epochs 1 && python eval.py"
+- 專案根目錄：從目前目錄往上找到的第一個有 .tp-project 檔的資料夾，否則是 git 的根目錄，否則是目前目錄。
+  容器裡的目錄是 /workspace/<專案根目錄的名稱>；.tp-project 第一行可以寫別的名稱。
+  兩個不同的資料夾不能用同一個容器目錄（tp 會拒絕）。
+- tp run、tp bg、tp sh 在容器裡對應的子資料夾執行（和目前目錄在專案裡的位置相同）。
+- 同步方向是這裡 → 容器，以這裡為準：容器裡的同名檔案會被覆蓋。這裡刪掉的檔案，容器裡不會跟著刪（用 tp prune）。
+- 不同步：任何一層的 .git .venv __pycache__ .DS_Store .claude，機密檔案 .env .env.* *.pem id_rsa* id_ecdsa*
+  id_ed25519* .netrc .aws .ssh credentials*.json CLAUDE.local.md；專案根目錄的 data outputs runs checkpoints
+  wandb venv .tp。其他要排除的寫在專案根目錄的 .tpignore（rsync 的格式，一行一個，例如 /lightning_logs、*.npy；
+  要留下某個檔案，在排除它的那一行之前寫「+ 檔名」）。
+- tp pull 只拉不會同步的路徑（outputs runs checkpoints wandb data，或 .tpignore 裡寫了的第一層名稱），
+  否則拉回的檔案下次同步時會蓋掉容器裡較新的。pull、push 的路徑以專案根目錄為準。
+- 背景任務的輸出存在容器的 <專案>/.tp/logs/<名稱>.log
+EOF
+}
+
+# 找出專案根目錄（ROOT）、容器裡的目錄（RDIR）、目前目錄在專案裡的位置（REL）。
+# 根目錄：從目前目錄往上找 .tp-project（不超過 git 的根目錄和家目錄）；沒有就是 git 的根目錄，再沒有就是目前目錄。
+# 家目錄和它的上層不行（會把 ~/.ssh、~/.claude 等同步過去）。
+resolve() {
+  here=$(pwd -P) || die "讀不到目前的目錄"
+  home=$(cd "${HOME:-/}" 2>/dev/null && pwd -P) || home=${HOME:-/}
+  top=$(git rev-parse --show-toplevel 2>/dev/null) && top=$(cd "$top" 2>/dev/null && pwd -P) || top=
+  ROOT=
+  d=$here
+  while :; do
+    if [ -f "$d/.tp-project" ]; then ROOT=$d; break; fi
+    case $d in /|"$home"|"$top") break ;; esac
+    d=$(dirname "$d")
+  done
+  [ -n "$ROOT" ] || ROOT=${top:-$here}
+  [ "$ROOT" != / ] || die "請在專案資料夾裡執行（目前的專案根目錄是 /）"
+  case $home/ in "$ROOT"/*) die "請在專案資料夾裡執行（目前的專案根目錄 ${ROOT} 包含整個家目錄）" ;; esac
+  NAME=${TP_PROJECT:-}
+  if [ -z "$NAME" ] && [ -f "$ROOT/.tp-project" ]; then
+    NAME=$(head -n 1 "$ROOT/.tp-project" | tr -d ' \t\r')
+  fi
+  [ -n "$NAME" ] || NAME=$(basename "$ROOT")
+  case $NAME in
+    ''|.|..|*/*|-*) ok= ;;
+    *) if plain "$NAME"; then ok=1; else ok=; fi ;;
+  esac
+  [ -n "$ok" ] || die "容器裡的專案名稱「${NAME}」不能用（只能用英數字、中日文和 . _ - + @ = , :）。請在專案根目錄建立 .tp-project，第一行寫要用的名稱，例如：echo myproj > $(q "$ROOT/.tp-project")"
+  RDIR=$TP_BASE/$NAME
+  REL=${here#"$ROOT"}
+  REL=${REL#/}
+}
+
+check_job() {
+  case $1 in
+    ''|[.-]*|*[!A-Za-z0-9._-]*) die "任務名稱只能用英數字和 . _ -，而且不能以 . 或 - 開頭：$1" ;;
+  esac
+}
+
+check_path() {
+  case $1 in
+    ''|.|./|/*|..|../*|*/..|*/../*) die "路徑要是專案裡的子資料夾或檔案（相對路徑）：$1" ;;
+  esac
+  plain "$1" || die "路徑含空白或特殊字元：$1"
+}
+
+# 容器裡的專案目錄記著它對應這台的哪個資料夾（.tp/origin），同名的兩個專案才不會混在一起。
+# 印出 new（容器裡還沒有記錄）、same（就是這個資料夾）或 other:<另一個資料夾>
+origin_state() {
+  remote_n "o=\$(cat $(q "$RDIR/.tp/origin") 2>/dev/null); if [ -z \"\$o\" ]; then echo new; elif [ \"\$o\" = $(q "$ROOT") ]; then echo same; else printf 'other:%s\\n' \"\$o\"; fi"
+}
+
+# need_origin claim：tp sync 用，容器裡還沒有記錄就記下這個資料夾。
+# need_origin check：其他指令用，這個資料夾要已經用 tp sync 同步過。
+need_origin() {
+  st=$(origin_state) || exit $?
+  case $st in
+    same) return 0 ;;
+    new)
+      [ "$1" = claim ] ||
+        die "這個資料夾（${ROOT}）還沒有同步到臺北過。先執行 tp info 看會同步哪些檔案，確認可以之後執行 tp sync，再重新執行這個指令。" ;;
+    other:*)
+      [ "$1" = claim ] && [ -n "$MOVED" ] || die "容器裡的 ${RDIR} 已經是另一個資料夾（${st#other:}）在用，不能共用。
+  - 兩個不同的專案同名：在這個專案的根目錄建立 .tp-project，第一行寫另一個名稱，例如：echo ${NAME}-2 > $(q "$ROOT/.tp-project")
+  - 同一個專案搬了位置（${st#other:} → ${ROOT}）：確認之後執行 tp sync --moved" ;;
+    *) die "讀不到容器裡的專案資訊（${st}）" ;;
+  esac
+  remote_n "mkdir -p $(q "$RDIR/.tp") && printf '%s\\n' $(q "$ROOT") > $(q "$RDIR/.tp/origin")" || exit $?
+  printf 'tp: 記下容器裡的 %s 對應這裡的 %s\n' "$RDIR" "$ROOT" >&2
+}
+
+# 同步用的 rsync。規則依序是 .tp（tp 自己的紀錄，不能被蓋掉）、.tpignore、內建的排除；rsync 用第一條符合的規則。
+sync_rsync() {
+  set -- --exclude=.git --exclude=.venv --exclude=__pycache__ --exclude=.DS_Store --exclude=.claude \
+    --exclude=/data --exclude=/outputs --exclude=/runs --exclude=/checkpoints --exclude=/wandb --exclude=/venv \
+    --exclude=.env --exclude='.env.*' --exclude='*.pem' --exclude='id_rsa*' --exclude='id_ecdsa*' \
+    --exclude='id_ed25519*' --exclude=.netrc --exclude=.aws --exclude=.ssh --exclude='credentials*.json' \
+    --exclude=CLAUDE.local.md "$@"
+  if [ -f "$ROOT/.tpignore" ]; then set -- --exclude-from="$ROOT/.tpignore" "$@"; fi
+  rsync --exclude=/.tp "$@"
+}
+
+rsync_status() {   # rsync_status <結束碼> <做什麼>
+  case $1 in
+    0) ;;
+    24) echo "tp: （有檔案在$2時剛好被刪掉，略過）" >&2 ;;
+    23) die "$2沒有完成（rsync 結束碼 23：有檔案讀不到或寫不進去，原因在上面）。不需要同步的檔案可以寫進 $ROOT/.tpignore" ;;
+    *) die "$2失敗（rsync 結束碼 ${1}）" ;;
+  esac
+}
+
+do_sync() {   # do_sync claim|check（見 need_origin）
+  need_origin "$1"
+  printf 'tp: 同步 %s → %s:%s\n' "$ROOT" "$TP_HOST" "$RDIR" >&2
+  sync_rsync -a -e "$TP_SSH" "$ROOT/" "$TP_HOST:$RDIR/" </dev/null
+  rsync_status $? 同步
+}
+
+human() { awk -v b="$1" 'BEGIN { split("B KB MB GB TB", u, " "); i = 1; while (b >= 1024 && i < 5) { b /= 1024; i++ }
+  if (i == 1) printf "%d %s", b, u[i]; else printf "%.1f %s", b, u[i] }'; }
+
+cmd_info() {
+  [ $# -eq 0 ] || die "用法：tp info"
+  resolve
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/tp-info.XXXXXX") || die "建不了暫存目錄"
+  mkdir "$tmp/dst"
+  sync_rsync -n -a --out-format='%l %n' "$ROOT/" "$tmp/dst/" </dev/null > "$tmp/list" 2> "$tmp/err"
+  rst=$?
+  grep -v '/$' "$tmp/list" > "$tmp/files"
+  echo "專案根目錄（這裡）：$ROOT"
+  echo "容器裡的目錄：$TP_HOST:$RDIR"
+  [ -z "$REL" ] || echo "目前目錄在專案裡的位置：$REL（tp run、tp bg、tp sh 會在容器的同一個位置執行）"
+  if [ -f "$ROOT/.tpignore" ]; then echo "排除規則：內建的（見 tp help）和 .tpignore"; else echo "排除規則：內建的（見 tp help）；沒有 .tpignore"; fi
+  [ "$rst" -eq 0 ] || echo "（列檔案時 rsync 結束碼 ${rst}：$(tail -n 2 "$tmp/err" | tr '\n' ' ')）"
+  n=$(wc -l < "$tmp/files" | tr -d ' ')
+  total=$(awk '{ s += $1 } END { printf "%.0f", s }' "$tmp/files")
+  echo "會同步：$n 個檔案，共 $(human "$total")"
+  if [ "$n" -gt 0 ]; then
+    echo "最大的檔案："
+    sort -rn "$tmp/files" | head -n 5 | while read -r size name; do printf '  %10s  %s\n' "$(human "$size")" "$name"; done
+  fi
+  sus=$(cut -d' ' -f2- "$tmp/files" | grep -iE '(^|/)[^/]*(secret|passw|credential|private[-_.]?key|api[-_.]?key|access[-_.]?key)[^/]*$|\.(key|p12|pfx|jks|keystore|kdbx|pypirc|npmrc)$|(^|/)(\.htpasswd|kubeconfig|token|\.token|hf_token)$' | head -n 10)
+  if [ -n "$sus" ]; then
+    echo "檔名像是機密、請確認要不要同步的檔案（不要的話寫進 .tpignore）："
+    printf '%s\n' "$sus" | sed 's/^/  /'
+  fi
+  rm -rf "$tmp"
+  if st=$(origin_state 2>/dev/null); then
+    case $st in
+      same) echo "容器裡：已經同步過（tp run、tp bg 會先同步改動的檔案）" ;;
+      new) echo "容器裡：還沒有同步過。確認上面的範圍可以之後，執行 tp sync" ;;
+      other:*) echo "容器裡：✗ $RDIR 已經是另一個資料夾（${st#other:}）在用；執行 tp sync 會看到處理方式" ;;
+    esac
+  else
+    echo "容器裡：連不上，看不到（執行 tp up）"
+  fi
+}
+
+cmd_sync() {
+  case ${1:-} in --moved) MOVED=1; shift ;; esac
+  [ $# -eq 0 ] || die "用法：tp sync [--moved]"
+  resolve
+  do_sync claim
+  echo "tp: 已同步到 $TP_HOST:$RDIR"
+}
+
+cmd_run() {
+  [ $# -gt 0 ] || die "用法：tp run <指令>"
+  resolve
+  do_sync check
+  remote "bash -lc $(q 'cd "$1" 2>/dev/null || { echo "tp: 容器裡沒有 $1（目前的子資料夾沒有同步過去？）" >&2; exit 1; }; export PYTHONUNBUFFERED=1; eval "$2"') tp $(q "$RDIR/$REL") $(q "$*"); $NO255"
+  exit $?
+}
+
+cmd_bg() {
+  [ $# -ge 2 ] || die "用法：tp bg <名稱> <指令>"
+  job=$1
+  shift
+  check_job "$job"
+  resolve
+  do_sync check
+  remote "bash -s -- $(q "$RDIR") $(q "$job") $(q "$*") $(q "${REL:-.}")" <<'EOF'
+cd "$1" || exit 1
+job=$2
+cmd=$3
+wd=$4
+[ -d "$wd" ] || { echo "tp: 容器裡沒有 $1/$wd（目前的子資料夾沒有同步過去？）" >&2; exit 1; }
+mkdir -p .tp/logs .tp/jobs
+lock=.tp/jobs/$job.lock
+if ! mkdir "$lock" 2>/dev/null; then
+  echo "tp: 另一個 tp bg $job 正在啟動。確定沒有的話（例如上次啟動時斷線），刪掉容器裡的 $1/$lock 再試" >&2
+  exit 3
+fi
+trap 'rmdir "$lock"' EXIT
+pidf=$PWD/.tp/jobs/$job.pid
+exitf=$PWD/.tp/jobs/$job.exit
+logf=$PWD/.tp/logs/$job.log
+# PID 檔記「PID 啟動時間」：容器重新啟動後，同一個 PID 可能是別的程序，啟動時間也相同才算是這個任務
+alive() {
+  [ -f "$1" ] || return 1
+  read -r p t < "$1" || return 1
+  [ -n "$p" ] && [ -n "${t:-}" ] && kill -0 "$p" 2>/dev/null &&
+    [ "$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f20)" = "$t" ]
+}
+if [ ! -f "$exitf" ] && alive "$pidf"; then
+  echo "tp: 背景任務 $job 還在執行；要重跑請先 tp kill $job" >&2
+  exit 3
+fi
+rm -f "$pidf" "$exitf"
+printf '# %s 開始：%s\n' "$(date '+%F %T %Z')" "$cmd" > "$logf"
+# 任務自己寫下 PID（也是它的程序群組 ID，tp kill 用）和啟動時間，結束時寫下結束碼。
+# 進度條（tqdm）寫進記錄檔時每 5 秒更新一次就好
+runner='echo "$$ $(sed "s/.*) //" /proc/$$/stat | cut -d" " -f20)" > "$1"; export PYTHONUNBUFFERED=1 TQDM_MININTERVAL=${TQDM_MININTERVAL:-5}; ( eval "$3" ); echo $? > "$2"'
+nohup setsid bash -lc "cd $(printf '%q' "$PWD/$wd") || exit 1; $runner" tp "$pidf" "$exitf" "$cmd" >> "$logf" 2>&1 < /dev/null &
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  [ -s "$pidf" ] && break
+  sleep 0.1
+done
+echo "tp: 已在背景開始 ${job}（看輸出：tp log ${job}；看狀態：tp ps）"
+EOF
+  exit $?
+}
+
+cmd_log() {
+  [ $# -ge 1 ] && [ $# -le 2 ] || die "用法：tp log <名稱> [行數]"
+  job=$1
+  n=${2:-40}
+  check_job "$job"
+  case $n in ''|*[!0-9]*) die "行數要是數字：$n" ;; esac
+  resolve
+  need_origin check
+  remote "bash -s -- $(q "$RDIR/.tp/logs/$job.log") $(q "$n") $(q "$job")" <<'EOF'
+[ -f "$1" ] || { echo "tp: 找不到背景任務 $3 的輸出" >&2; exit 1; }
+cr=$(printf '\r')
+# 進度條（tqdm 等）用 \r 一再改寫同一行：每行只留最後的狀態。只看最後 1 MB，每行最多 2000 個位元組
+tail -c 1000000 "$1" | sed "s/$cr\$//; s/.*$cr//" | tail -n "$2" | cut -c1-2000
+EOF
+  exit $?
+}
+
+cmd_ps() {
+  RDIR=
+  if (resolve) >/dev/null 2>&1; then
+    resolve
+    st=$(origin_state) || exit $?
+    case $st in
+      same) ;;
+      other:*) echo "（容器裡的 $RDIR 是另一個資料夾 ${st#other:} 在用，這裡不列它的任務；見 tp info）"; RDIR= ;;
+      *) RDIR= ;;
+    esac
+  fi
+  remote "bash -s -- $(q "$RDIR")" <<'EOF'
+alive() {
+  [ -f "$1" ] || return 1
+  read -r p t < "$1" || return 1
+  [ -n "$p" ] && [ -n "${t:-}" ] && kill -0 "$p" 2>/dev/null &&
+    [ "$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f20)" = "$t" ]
+}
+found=
+if [ -n "$1" ] && cd "$1" 2>/dev/null && [ -d .tp/jobs ]; then
+  for f in .tp/jobs/*.pid; do
+    [ -e "$f" ] || continue
+    found=1
+    job=$(basename "$f" .pid)
+    if [ -f ".tp/jobs/$job.exit" ]; then
+      st="結束（exit $(cat ".tp/jobs/$job.exit")）"
+    elif alive "$f"; then
+      st="執行中"
+    else
+      st="已停止（被強制結束，或容器重新啟動過）"
+    fi
+    head=$(head -n 1 ".tp/logs/$job.log" 2>/dev/null)
+    printf '%-20s %s  %s\n' "$job" "$st" "${head#"# "}"
+  done
+fi
+[ -n "$found" ] || echo "（這個專案沒有背景任務）"
+echo
+if nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total --format=csv,noheader 2>/dev/null; then
+  echo "（GPU 是所有同事共用的：上面的使用量包含別人的任務）"
+else
+  echo "（這台機器沒有 nvidia-smi）"
+fi
+EOF
+  exit $?
+}
+
+cmd_kill() {
+  [ $# -eq 1 ] || die "用法：tp kill <名稱>"
+  job=$1
+  check_job "$job"
+  resolve
+  need_origin check
+  remote "bash -s -- $(q "$RDIR") $(q "$job")" <<'EOF'
+cd "$1" 2>/dev/null || { echo "tp: 找不到專案目錄 $1" >&2; exit 1; }
+job=$2
+pidf=.tp/jobs/$job.pid
+alive() {
+  [ -f "$1" ] || return 1
+  read -r p t < "$1" || return 1
+  [ -n "$p" ] && [ -n "${t:-}" ] && kill -0 "$p" 2>/dev/null &&
+    [ "$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f20)" = "$t" ]
+}
+[ -f "$pidf" ] || { echo "tp: 沒有叫 $job 的背景任務" >&2; exit 1; }
+if [ -f ".tp/jobs/$job.exit" ] || ! alive "$pidf"; then
+  echo "tp: $job 已經沒有在執行"
+  exit 0
+fi
+read -r pid _ < "$pidf"
+kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid"
+echo "tp: 已請 $job 結束（給它最多 30 秒存檔）…"
+i=0
+while [ "$i" -lt 60 ]; do
+  kill -0 -- "-$pid" 2>/dev/null || { echo "tp: 已停止 $job"; exit 0; }
+  sleep 0.5
+  i=$((i + 1))
+done
+kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid"
+echo "tp: 30 秒後還沒結束，已強制停止 $job"
+EOF
+  exit $?
+}
+
+# tp pull 只拉不會同步過去的路徑：否則拉回的檔案下次同步時，會蓋掉容器裡（任務之後才寫的）較新的檔案
+pull_ok() {
+  top=${1%%/*}
+  case $top in outputs|runs|checkpoints|wandb|data) return 0 ;; esac
+  [ -f "$ROOT/.tpignore" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    case $line in '- '*) line=${line#- } ;; esac
+    line=${line#/}
+    line=${line%/}
+    if [ "$line" = "$top" ] || [ "$line" = "$1" ]; then return 0; fi
+  done < "$ROOT/.tpignore"
+  return 1
+}
+
+cmd_pull() {
+  big=
+  if [ "${1:-}" = --big ]; then big=1; shift; fi
+  [ $# -le 1 ] || die "用法：tp pull [--big] [路徑]"
+  path=${1:-outputs}
+  path=${path%/}
+  check_path "$path"
+  resolve
+  pull_ok "$path" || die "$path 會從這裡同步到容器（以這裡為準），拉回來之後，下次同步會用拉回的檔案蓋掉容器裡較新的。請讓程式把結果寫到 outputs/（模型權重寫到 checkpoints/），或把 /${path%%/*} 加進 $ROOT/.tpignore 之後再拉"
+  need_origin check
+  r=$(q "$RDIR/$path")
+  info=$(remote_n "if [ -L $r ]; then echo link; elif [ -d $r ]; then echo \"dir \$(du -sk --apparent-size $r | cut -f1)\"; elif [ -e $r ]; then echo \"file \$(du -sk --apparent-size $r | cut -f1)\"; fi") || exit $?
+  kind=${info%% *}
+  kb=${info#* }
+  case $kind in
+    link) die "容器裡的 $path 是符號連結，不拉回（它可能指向專案以外的資料）" ;;
+    dir|file) ;;
+    *) die "容器的專案裡沒有 $path" ;;
+  esac
+  case $kb in ''|*[!0-9]*) die "算不出容器裡 $path 的大小：$kb" ;; esac
+  if [ "$kb" -gt "$BIG_KB" ] && [ -z "$big" ]; then
+    die "容器裡的 $path 有 $(human $((kb * 1024)))：只拉需要的檔案（例如 tp pull $path/<檔案>）；確定要整個拉回時加 --big：tp pull --big $path"
+  fi
+  free=$(df -Pk "$ROOT" 2>/dev/null | awk 'NR == 2 { print $4 }')
+  case $free in ''|*[!0-9]*) free= ;; esac
+  if [ -n "$free" ] && [ "$kb" -gt $((free - BIG_KB)) ]; then
+    die "這台伺服器的空間不夠：$path 有 $(human $((kb * 1024)))，$ROOT 所在的磁碟只剩 $(human $((free * 1024)))（要留 1 GB）"
+  fi
+  if [ "$kind" = dir ]; then
+    mkdir -p "$ROOT/$path" || exit 1
+    src=$TP_HOST:$RDIR/$path/
+    dst=$ROOT/$path/
+  else
+    mkdir -p "$ROOT/$(dirname "$path")" || exit 1
+    src=$TP_HOST:$RDIR/$path
+    dst=$ROOT/$(dirname "$path")/
+  fi
+  # 不拉指向外面的符號連結，也不拉 Claude Code 會讀的設定檔（免得容器裡的檔案變成給 Claude 的指示）
+  rsync -a --safe-links --exclude=CLAUDE.md --exclude=CLAUDE.local.md --exclude=.claude \
+    -e "$TP_SSH" "$src" "$dst" </dev/null
+  rsync_status $? 拉回
+  echo "tp: 已拉回 $path"
+}
+
+cmd_push() {
+  [ $# -eq 1 ] || die "用法：tp push <路徑>"
+  path=${1%/}
+  check_path "$path"
+  resolve
+  need_origin check
+  links=--copy-unsafe-links      # 指向外面的符號連結傳實際的內容（常見：data 連到別處的資料集）
+  if [ -d "$ROOT/$path" ]; then
+    remote_n "mkdir -p $(q "$RDIR/$path")" || exit $?
+    src=$ROOT/$path/
+    dst=$TP_HOST:$RDIR/$path/
+  elif [ -e "$ROOT/$path" ]; then
+    [ ! -L "$ROOT/$path" ] || links=--copy-links
+    remote_n "mkdir -p $(q "$RDIR/$(dirname "$path")")" || exit $?
+    src=$ROOT/$path
+    dst=$TP_HOST:$RDIR/$(dirname "$path")/
+  else
+    die "找不到 $ROOT/$path"
+  fi
+  rsync -a "$links" --exclude=.DS_Store --exclude=__pycache__ --exclude=.git \
+    --exclude=.env --exclude='.env.*' --exclude='*.pem' --exclude='id_rsa*' --exclude='id_ecdsa*' \
+    --exclude='id_ed25519*' --exclude=.netrc --exclude=.aws --exclude=.ssh --exclude='credentials*.json' \
+    -e "$TP_SSH" "$src" "$dst" </dev/null
+  rsync_status $? 上傳
+  echo "tp: 已上傳 $path"
+}
+
+cmd_prune() {
+  yes=
+  if [ "${1:-}" = --yes ]; then yes=1; shift; fi
+  [ $# -eq 0 ] || die "用法：tp prune [--yes]"
+  resolve
+  need_origin check
+  list=$(sync_rsync -n -a --delete --out-format='%o %n' -e "$TP_SSH" "$ROOT/" "$TP_HOST:$RDIR/" </dev/null) ||
+    rsync_status $? 比對
+  list=$(printf '%s\n' "$list" | sed -n 's/^del\. //p')
+  if [ -z "$list" ]; then
+    echo "tp: 容器裡沒有多出來的檔案"
+    exit 0
+  fi
+  n=$(printf '%s\n' "$list" | wc -l | tr -d ' ')
+  echo "容器裡有這些檔案、這裡沒有（這裡刪掉或改名後留下的舊檔，也可能是程式在容器裡寫出來的結果），共 $n 項："
+  printf '%s\n' "$list" | head -n 50 | sed 's/^/  /'
+  [ "$n" -le 50 ] || echo "  …（只列前 50 項）"
+  if [ -z "$yes" ]; then
+    echo "確認都可以刪掉之後執行：tp prune --yes（要留的結果先 tp pull 或改寫到 outputs/；背景任務還在寫檔案時不要執行）"
+    exit 0
+  fi
+  sync_rsync -a --delete -e "$TP_SSH" "$ROOT/" "$TP_HOST:$RDIR/" </dev/null
+  rsync_status $? 刪除
+  echo "tp: 已刪除容器裡多出來的檔案，並同步"
+}
+
+cmd_sh() {
+  resolve
+  st=$(origin_state) || exit $?
+  case $st in
+    same) ;;
+    other:*) need_origin check ;;
+    *) [ $# -eq 0 ] || need_origin check ;;
+  esac
+  if [ $# -eq 0 ]; then
+    if [ "$st" = same ]; then
+      d=$RDIR/$REL
+    else
+      d=$TP_BASE
+      echo "tp: 這個資料夾還沒有同步過，先開在 $TP_BASE" >&2
+    fi
+    $TP_SSH -t "$TP_HOST" "cd $(q "$d") 2>/dev/null || cd $(q "$RDIR") 2>/dev/null || cd $(q "$TP_BASE"); exec bash -l"
+  else
+    remote "bash -lc $(q 'cd "$1" 2>/dev/null || { echo "tp: 容器裡沒有 $1（目前的子資料夾沒有同步過去？）" >&2; exit 1; }; export PYTHONUNBUFFERED=1; eval "$2"') tp $(q "$RDIR/$REL") $(q "$*"); $NO255"
+  fi
+  exit $?
+}
+
+cmd_up() {
+  if $TP_SSH -O check "$TP_HOST" >/dev/null 2>&1; then
+    # 共用的連線還在，但網路斷過時它可能已經沒有回應（要約 1 分鐘才會自己關閉），所以實際執行一次確認
+    if $UPTO $TP_SSH "$TP_HOST" true </dev/null >/dev/null 2>&1; then
+      echo "tp: 已經連上 $TP_HOST"
+      exit 0
+    fi
+    echo "tp: 原本的連線沒有回應，關閉後重新連線" >&2
+    $TP_SSH -O exit "$TP_HOST" >/dev/null 2>&1
+  fi
+  if $TP_SSH -fN "$TP_HOST" </dev/null; then
+    echo "tp: 已連上 ${TP_HOST}，之後的 tp 指令會共用這條連線"
+  else
+    echo "tp: 連不上 ${TP_HOST}。逐站檢查：" >&2
+    check_route >&2
+    exit 1
+  fi
+}
+
+cmd_down() {
+  if $TP_SSH -O exit "$TP_HOST" 2>/dev/null; then
+    echo "tp: 已關閉連線"
+  else
+    echo "tp: 目前沒有連線"
+  fi
+}
+
+[ $# -gt 0 ] || { usage; exit 0; }
+shift
+case $CMD in
+  up)    cmd_up ;;
+  down)  cmd_down ;;
+  info)  cmd_info ${1+"$@"} ;;
+  sync)  cmd_sync ${1+"$@"} ;;
+  run)   cmd_run ${1+"$@"} ;;
+  bg)    cmd_bg ${1+"$@"} ;;
+  log)   cmd_log ${1+"$@"} ;;
+  ps)    cmd_ps ;;
+  kill)  cmd_kill ${1+"$@"} ;;
+  pull)  cmd_pull ${1+"$@"} ;;
+  push)  cmd_push ${1+"$@"} ;;
+  prune) cmd_prune ${1+"$@"} ;;
+  sh)    cmd_sh ${1+"$@"} ;;
+  help|-h|--help) usage ;;
+  *) printf 'tp: 不認得的子指令：%s\n\n' "$CMD" >&2; usage >&2; exit 2 ;;
+esac

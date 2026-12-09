@@ -1,0 +1,30 @@
+# 把 Switch 連進來的連線轉到 VM（172.31.251.2）的同一個埠；由 tp-vm-proxy@<埠>.socket 啟動。
+# systemd-socket-proxyd 只搬運位元組、不解讀內容；SSH 是端到端加密的，這台主機看不到內容。
+# 以臨時的無權限帳號（DynamicUser）執行，碰不到主機的檔案。
+[Unit]
+Description=tp GPU: forward port %i to the VM
+Requires=tp-vm-proxy@%i.socket
+After=tp-vm-proxy@%i.socket
+
+[Service]
+ExecStart=/lib/systemd/systemd-socket-proxyd 172.31.251.2:%i
+DynamicUser=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

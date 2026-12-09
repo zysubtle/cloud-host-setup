@@ -1,0 +1,11 @@
+# 每分鐘執行一次 tp-vm-guard.service。
+[Unit]
+Description=tp GPU: run tp-vm-guard every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,30 @@
+#cloud-config
+# tp-gpu-vm 第一次開機的設定（cloud-init）。用 cloud-localds 做成 seed ISO，步驟見 README-IT.md。
+# 只建立 IT 維護用的帳號 tpadmin（只能用金鑰登入、可以 sudo），不安裝任何套件（VM 連不到網路）。
+# 不建立預設的 ubuntu 帳號。
+hostname: tp-gpu-vm
+users:
+  - name: tpadmin
+    gecos: tp GPU VM admin
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      # 換成 IT 管理員的 SSH 公開金鑰（一行一把）
+      - "ssh-ed25519 AAAA_REPLACE_WITH_IT_ADMIN_PUBLIC_KEY it-admin"
+disable_root: true
+ssh_pwauth: false
+package_update: false
+package_upgrade: false
+write_files:
+  - path: /etc/ssh/sshd_config.d/10-tp.conf
+    permissions: "0644"
+    content: |
+      # tp-gpu-vm: only tpadmin, public key only (written by cloud-init)
+      AllowUsers tpadmin
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      X11Forwarding no
+      AllowAgentForwarding no

@@ -1,0 +1,14 @@
+# 由 tp-vm-guard.timer 每分鐘執行：主機的防火牆規則被刪除或改動時重新套用，再檢查 VM 目前的設定
+# （tp-vm-check.py guard：裝置、tp-vm 網路、tpvm0 上接了什麼、檔案權限）。
+# 任何一步失敗就關掉 tp-gpu-vm（virsh destroy，等於拔電源）：寧可停機，也不在界線不確定時讓 VM 繼續跑。
+# VM 被關掉後不會自己重新啟動；IT 修正後執行 sudo virsh start tp-gpu-vm。
+[Unit]
+Description=tp GPU: check the host firewall and the VM configuration
+After=libvirtd.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /srv/tp-vm/vm-firewall.sh apply
+ExecStart=/usr/bin/python3 -I /srv/tp-vm/tp-vm-check.py guard
+ExecStopPost=/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || /usr/bin/virsh -c qemu:///system destroy tp-gpu-vm'
+TimeoutStartSec=120

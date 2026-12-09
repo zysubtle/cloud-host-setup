@@ -1,0 +1,43 @@
+# 東京跳板：同事 %i 的通道。由 tokyo-admin.py 在「開通同事」時安裝、啟用；狀態：sudo systemctl status tp-tunnel@<名稱>
+#
+# 以帳號 tp-tunnel 執行 ssh，由這台主動連到臺北 Switch（轉送帳號 tp-relay），並在這台的 127.0.0.1:<入口埠> 等連線：
+# 收到的連線經這條 SSH 連線，由 Switch 轉到臺北 GPU 伺服器上這位同事的容器（ssh -N -L）。
+#   /etc/tp-tunnel/ssh_config      Switch 的位址、埠和連線選項（StrictHostKeyChecking yes）
+#   /etc/tp-tunnel/known_hosts     Switch 的主機金鑰（來自臺北碼）：不符合就不連線
+#   /etc/tp-tunnel/keys/%i         這位同事專用的通道私鑰：只在這台；Switch 只讓它轉送到這位同事的容器
+#   /etc/tp-tunnel/users/%i.env    TP_FORWARD=127.0.0.1:<入口埠>:<GPU 伺服器>:<容器埠>
+# 斷線或連不上時 ssh 結束，10 秒後重試同一條路線；不會改走別的路線。
+[Unit]
+Description=tp GPU: tunnel for %i (127.0.0.1 entry -> Taipei Switch -> GPU container)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=tp-tunnel
+Group=tp-tunnel
+EnvironmentFile=/etc/tp-tunnel/users/%i.env
+ExecStart=/usr/bin/ssh -F /etc/tp-tunnel/ssh_config -i /etc/tp-tunnel/keys/%i -N -L ${TP_FORWARD} tp-switch
+Restart=always
+RestartSec=10
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

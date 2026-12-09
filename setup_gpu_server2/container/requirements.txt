@@ -1,0 +1,11 @@
+# 建置共用映像（Dockerfile.base）時從 PyPI 安裝的 Python 套件；容器執行時不能上網。
+# 只接受預先編譯好的 wheel。依團隊需要增減，改完要重建共用映像（見 README-IT.md）。
+# PyTorch 不寫在這裡：它由 Dockerfile.base 的 TORCH_INDEX_URL、TORCH_PACKAGES 另外安裝，
+# 才能配合 VM 裡的驅動選 CUDA 版本。torchvision、torchaudio 也請加在 TORCH_PACKAGES。
+numpy
+scipy
+pandas
+scikit-learn
+matplotlib
+h5py
+tqdm

@@ -1,0 +1,33 @@
+# 臺北 GPU 隔離容器的 sshd 設定
+# sshd 以容器裡的一般使用者（dev）身分執行，不需要 root，因此只能登入 dev 這一個帳號。
+# 只接受金鑰登入。金鑰清單由 IT 管理，以唯讀方式掛載到 /etc/tp-gpu/keys/。
+
+Port 2222
+HostKey /var/lib/tp-gpu/ssh_host_ed25519_key
+PidFile /var/lib/tp-gpu/sshd.pid
+AuthorizedKeysFile /etc/tp-gpu/keys/authorized_keys
+
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+PermitRootLogin no
+UsePAM no
+MaxAuthTries 3
+LoginGraceTime 30
+MaxSessions 20
+
+# 容器不當跳板，也不轉送任何連線
+DisableForwarding yes
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+GatewayPorts no
+PermitUserEnvironment no
+
+PrintMotd no
+ClientAliveInterval 60
+ClientAliveCountMax 3
+Subsystem sftp internal-sftp

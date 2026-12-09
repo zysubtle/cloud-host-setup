@@ -1,0 +1,12 @@
+# tp-gpu-vm 的網路（netplan v2 格式，cloud-init 寫進 VM）：固定 IP 172.31.251.2/30。
+# 沒有預設閘道、沒有 DNS、不用 DHCP、不用 IPv6：VM 只和主機（172.31.251.1）講話。
+version: 2
+ethernets:
+  tpvm:
+    match:
+      name: "en*"
+    addresses: [172.31.251.2/30]
+    dhcp4: false
+    dhcp6: false
+    accept-ra: false
+    link-local: []

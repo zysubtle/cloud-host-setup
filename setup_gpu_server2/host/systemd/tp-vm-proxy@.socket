@@ -1,0 +1,14 @@
+# 臺北 GPU 伺服器：在 10.41.152.183:<埠> 等 Switch 連進來，交給 tp-vm-proxy@<埠>.service 轉到 VM 的同一個埠。
+# 一個同事一個埠，例如：sudo systemctl enable --now tp-vm-proxy@2222.socket
+# 只有 Switch 連得進來（vm-firewall.sh 的規則）；埠要在 /etc/default/tp-vm-firewall 的 PORTS 範圍裡。
+# GPU 伺服器的 IP 不是 10.41.152.183 時，改下面 ListenStream 的位址。
+[Unit]
+Description=tp GPU: listen on 10.41.152.183:%i for the VM
+
+[Socket]
+ListenStream=10.41.152.183:%i
+FreeBind=yes
+NoDelay=yes
+
+[Install]
+WantedBy=sockets.target

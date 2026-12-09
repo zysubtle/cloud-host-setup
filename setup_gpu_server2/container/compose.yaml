@@ -1,0 +1,101 @@
+# 臺北 GPU 隔離容器：每位同事一個 service。在 GPU 伺服器的 VM（tp-gpu-vm）裡執行；這個檔案裡的「主機」指這台 VM。
+# 這是範本：VM 上實際用的 /srv/tp-gpu/build/compose.yaml 由 taipei-it.py 產生，services 依 /srv/tp-gpu/users.json
+# （新增、移除同事用 taipei-it.py 的選單），mem_limit 用設定時填的值。下面的 tp-gpu-user1 只是範例。
+# 不要手動修改產生的檔案：taipei-it.py 下次會覆寫它。
+# 全部容器的啟動、停止用 systemctl（sudo systemctl start|stop|restart tp-gpu.service）：它先套用防火牆，
+# 容器啟動後再檢查設定，有問題就停止所有容器；開機時也由它啟動。
+# 防火牆已經在作用中（tp-gpu-firewall.timer 在執行）時，重建某一位同事的容器可以只啟動那一個：
+#   cd /srv/tp-gpu/build && sudo docker compose up -d tp-gpu-userN && sudo python3 -I check-containers.py --stop
+# 這個檔案裡的安全設定由 check-containers.py 檢查，改了以後檢查不通過，容器會被停止。
+name: tp-gpu
+
+x-tp-gpu: &tp-gpu
+  pull_policy: never            # 映像只在本機建置，不從任何 registry 下載
+  restart: "no"                 # 開機時不讓 Docker 自己啟動容器：由 tp-gpu.service 先套用防火牆再啟動
+  init: true                    # 回收背景任務結束後留下的程序
+  networks: [tp-gpu-net]
+  dns: ["192.0.2.1"]            # 不存在的 DNS（文件保留位址）：容器查不到任何名稱，也不能藉 DNS 查詢把資料送出去
+  dns_search: ["."]             # 不帶入主機的搜尋網域（公司內部網域名稱）
+  read_only: true               # 系統檔案唯讀；可寫的只有下面的 tmpfs 和掛載的目錄
+  tmpfs:                        # 重新啟動就清空；用量算在 mem_limit 裡
+    - /tmp:exec,mode=1777,size=16g
+    - /var/tmp:exec,mode=1777,size=4g
+    - /home:exec,mode=1777,size=8g
+  shm_size: "16gb"              # PyTorch DataLoader 多程序需要
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  cgroup: private
+  sysctls:                      # 容器內關閉 IPv6。主機開機參數有 ipv6.disable=1 時刪掉這兩行
+    net.ipv6.conf.all.disable_ipv6: 1
+    net.ipv6.conf.default.disable_ipv6: 1
+  pids_limit: 16384             # 防止程序無限增生拖垮主機
+  mem_limit: 64g                # 每個容器的記憶體上限（taipei-it.py 換成設定時填的值）
+  memswap_limit: 64g            # 和 mem_limit 相同：不使用 swap
+  ulimits:
+    core: 0                     # 程式當掉時不產生 core dump
+  logging:                      # 容器的 sshd 紀錄，自動輪替，最多 5 × 20 MB
+    driver: local
+    options:
+      max-size: "20m"
+      max-file: "5"
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            # VM 裡只有直通進來的那張 4090，所有容器共用。VM 有多張 GPU 時，可以改用 device_ids
+            # 分給不同的容器，例如 device_ids: ["0"]（編號見 VM 裡的 nvidia-smi -L）
+            count: all
+            capabilities: [gpu]
+
+services:
+  tp-gpu-user1:
+    <<: *tp-gpu
+    build:
+      context: .
+      network: none             # 建置時不能上網
+      args:
+        USER_UID: "61001"       # 每位同事不同：61001、61002…，主機上不能有這個 UID 的帳號
+    image: tp-gpu-user1:latest
+    container_name: tp-gpu-user1
+    hostname: tp-gpu-user1
+    ports:
+      # SSH 埠只開在 VM 的 172.31.251.2 上（只開 IPv4）：VM 2222 → 容器 2222。
+      # GPU 伺服器的 tp-vm-proxy@2222 把 Switch 連進來的連線轉到這裡；防火牆只讓 GPU 伺服器（172.31.251.1）連，見 README-IT.md
+      - "172.31.251.2:2222:2222"
+    volumes:
+      - /srv/tp-gpu/user1/workspace:/workspace
+      - /srv/tp-gpu/user1/state:/var/lib/tp-gpu
+      - /srv/tp-gpu/user1/keys:/etc/tp-gpu/keys:ro
+      # 核准給容器用的資料（唯讀）。放在這裡的資料會被 Claude 讀到、送到 Anthropic，見 README-IT.md
+      # - /srv/tp-gpu/datasets/approved:/data:ro
+
+  # tp-gpu-user2:
+  #   <<: *tp-gpu
+  #   build:
+  #     context: .
+  #     network: none
+  #     args:
+  #       USER_UID: "61002"
+  #   image: tp-gpu-user2:latest
+  #   container_name: tp-gpu-user2
+  #   hostname: tp-gpu-user2
+  #   ports:                        # GPU 伺服器上也要開 tp-vm-proxy@2223.socket
+  #     - "172.31.251.2:2223:2222"
+  #   volumes:
+  #     - /srv/tp-gpu/user2/workspace:/workspace
+  #     - /srv/tp-gpu/user2/state:/var/lib/tp-gpu
+  #     - /srv/tp-gpu/user2/keys:/etc/tp-gpu/keys:ro
+
+networks:
+  tp-gpu-net:
+    name: tp-gpu-net
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: tp-gpu0                 # 防火牆用這個介面名稱；要改請一併改 BRIDGE
+      com.docker.network.bridge.enable_icc: "false"           # 容器之間互相連不到
+      com.docker.network.bridge.enable_ip_masquerade: "false" # 容器發出的封包不做位址轉換：防火牆之外的第二層
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24     # 防火牆用這個網段；和現有網段衝突就改，並一併改 SUBNET

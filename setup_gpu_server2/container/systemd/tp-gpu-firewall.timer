@@ -1,0 +1,11 @@
+# 每分鐘執行一次 tp-gpu-firewall.service：檢查並重新套用防火牆規則，再檢查容器設定。
+[Unit]
+Description=Check tp-gpu firewall and containers every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

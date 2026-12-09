@@ -1,0 +1,63 @@
+# 臺北 GPU 隔離容器的共用映像 tp-gpu-base：系統套件、Python 套件、sshd 設定。
+# 這一步需要網路，而且會執行第三方套件。請在沒有內部資料、可以上網的 Linux 電腦建置，
+# 再用 docker save / docker load 搬進 GPU 伺服器上的 VM（見 README-IT.md）：
+#   docker build -f Dockerfile.base -t tp-gpu-base:latest .
+#
+# BASE_IMAGE：CUDA 基底映像，提供系統的 CUDA 執行庫（PyTorch 不靠它，見下面的 TORCH_INDEX_URL）。
+#   CUDA 版本不能高於 VM 裡驅動支援的版本：在 VM 裡執行 nvidia-smi，看右上角的「CUDA Version」。
+#   12.6 以上：nvidia/cuda:12.6.3-runtime-ubuntu24.04（預設）
+#   12.8 / 12.9 / 13.0 以上：nvidia/cuda:12.8.1-runtime-ubuntu24.04、12.9.1-runtime-ubuntu24.04、13.0.1-runtime-ubuntu24.04
+#   只到 12.4：nvidia/cuda:12.4.1-runtime-ubuntu22.04（Python 3.10，新版 PyTorch 可能已不支援）
+#   以上標籤 2026-12-08 在 Docker Hub 確認存在。
+# TORCH_INDEX_URL：PyTorch 的套件來源。PyTorch 自帶 CUDA 執行庫，版本由這個來源決定，
+#   同樣不能高於 VM 的「CUDA Version」：12.6 以上用 cu126（預設），12.8 以上可以改 cu128；其他版本請看 pytorch.org 的安裝說明。
+#   PyPI 上預設的 torch 會跟著新版 CUDA 走，可能需要比 VM 裡更新的驅動，所以不從 PyPI 安裝。
+# TORCH_PACKAGES：從上面的來源安裝的套件；需要 torchvision、torchaudio 時加在這裡，例如 "torch torchvision"。
+ARG BASE_IMAGE=nvidia/cuda:12.6.3-runtime-ubuntu24.04
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      openssh-server rsync tmux git ca-certificates procps less nano \
+      python3 python3-venv \
+ && rm -rf /var/lib/apt/lists/* \
+ && rm -f /etc/ssh/ssh_host_*
+
+# Python 套件裝在 /opt/venv，擁有者是 root：容器裡的使用者不能修改，也不能在這裡放執行檔。
+# --only-binary：只接受預先編譯好的 wheel，建置時不執行任何套件的安裝腳本。
+# PyTorch 只從 TORCH_INDEX_URL 安裝（--index-url，不和 PyPI 混用），避免同名套件被冒用。
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu126
+ARG TORCH_PACKAGES=torch
+COPY requirements.txt /tmp/requirements.txt
+RUN python3 -m venv /opt/venv \
+ && /opt/venv/bin/pip install --no-cache-dir --only-binary=:all: --upgrade pip \
+ && /opt/venv/bin/pip install --no-cache-dir --only-binary=:all: --index-url "${TORCH_INDEX_URL}" ${TORCH_PACKAGES} \
+ && /opt/venv/bin/pip install --no-cache-dir --only-binary=:all: -r /tmp/requirements.txt \
+ && rm /tmp/requirements.txt
+
+# SSH 登入的 shell 不會繼承 Docker 的 ENV，所以把環境變數另外寫在 /etc/profile.d。
+RUN printf '%s\n' \
+      'export PATH="/opt/venv/bin:/usr/local/cuda/bin:$PATH"' \
+      'export LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONUNBUFFERED=1' \
+      > /etc/profile.d/tp-gpu.sh
+
+COPY sshd_config /etc/tp-gpu/sshd_config
+COPY entrypoint.sh /usr/local/bin/tp-entrypoint
+
+# Ubuntu 24.04 映像內建的 ubuntu 帳號用不到，移除。
+# 拿掉所有檔案的 setuid/setgid：容器已經設了 no-new-privileges，這是第二道保險。
+RUN chmod 644 /etc/tp-gpu/sshd_config \
+ && chmod 755 /usr/local/bin/tp-entrypoint \
+ && install -d -m 755 /etc/tp-gpu/keys \
+ && (userdel -r ubuntu 2>/dev/null || true) \
+ && (groupdel ubuntu 2>/dev/null || true) \
+ && find / -xdev -perm /6000 -type f -exec chmod a-s {} +
+
+ENV PATH=/opt/venv/bin:${PATH}
+# check-containers.py 用這個標籤找出所有用 tp-gpu 映像建立的容器（衍生的映像也會帶著）
+LABEL tp-gpu.base="1"
