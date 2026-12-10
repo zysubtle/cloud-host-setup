@@ -1111,7 +1111,7 @@ sudo rm -r /var/lib/tp-gpu-setup /var/log/tp-gpu-setup.log
   - `entrypoint.sh`、`sshd_config`（19 項）：和容器裡一樣以非 root 身分實際執行。第一次啟動產生主機金鑰，重新啟動後不變；state 目錄不能寫入時停下來；金鑰清單是空的時提醒；只接受登記的金鑰、只允許自己的帳號、不提供密碼登入；`ssh -W`、`-R` 轉送都被拒絕。測試時多設了 `StrictModes no`（測試資料夾在 /tmp 下面）和 `ListenAddress`
   - systemd 服務檔：用使用者層 systemd 模擬過七種情況（12-08 測的）；`tp-gpu-firewall` 的 service 和 timer 通過 `systemd-analyze verify`，`tp-gpu.service` 要有 Docker 才能檢查
 - **三支設定腳本和 `tp`**（`taipei-it.py`、`tokyo-admin.py`、`tokyo/install-tp.py`、`tokyo/tp`）：
-  - **一起跑（379 項）**：兩個本機 sshd 當東京跳板和 Switch（用 `setup-relay.sh` 設定）。東京跳板上的通道服務：測試機上不能用 root 的 systemd，所以換成假的 `systemctl`，它照設定包裡真正的 `tp-tunnel@.service` 執行那一行 ssh 指令（只把 `/etc/tp-tunnel` 換成測試資料夾），結束後 1 秒重跑（真的是 10 秒）。VM 用假的 docker、systemctl、nvidia-smi、apt-get，每位同事的「容器」是一個 sshd。照真實的順序執行三支腳本、互相傳遞代碼，最後用 `tp` 跑 up、info、sync、run、ps、bg、log、kill、pull、prune、down。也測了：
+  - **一起跑（386 項）**：兩個本機 sshd 當東京跳板和 Switch（用 `setup-relay.sh` 設定）。東京跳板上的通道服務：測試機上不能用 root 的 systemd，所以換成假的 `systemctl`，它照設定包裡真正的 `tp-tunnel@.service` 執行那一行 ssh 指令（只把 `/etc/tp-tunnel` 換成測試資料夾），結束後 1 秒重跑（真的是 10 秒）。VM 用假的 docker、systemctl、nvidia-smi、apt-get，每位同事的「容器」是一個 sshd。照真實的順序執行三支腳本、互相傳遞代碼，最後用 `tp` 跑 up、info、sync、run、ps、bg、log、kill、pull、prune、down。也測了：
     - **IT 要求的四點**：
       1. 通道服務用跳板上的設定連 Switch，嚴格核對主機金鑰。冒充的 Switch（同一個位址、不同的主機金鑰）在通道送出任何金鑰之前就被斷開，跳板的設定沒有被改動。
       2. 經每位同事的入口拿到的，是他的容器的主機金鑰，不是 Switch 的；兩位同事的入口各自對到各自的容器；入口只聽 `127.0.0.1`。通道沒有通到他的容器時（例如 Switch 還沒登記），跳板不產生連線碼，並停掉通道。
@@ -1123,6 +1123,7 @@ sudo rm -r /var/lib/tp-gpu-setup /var/log/tp-gpu-setup.log
     - VM 的選單：移除和恢復同事、列出、`/data`、資源上限；換新的共用映像（SHA-256 不符就不載入）；更新 VM 的套件（沒有維護連線時停下來、apt 經過 proxy、需要重新開機或驅動版本不符時提醒，不會自己重新開機）
     - 東京的出口 IP、Claude Code 伺服器的 IP、東京跳板的位址改了以後，照選單更新還連得上；中斷過的登記，重跑時會補回。Switch 換了 SSH 埠：東京跳板貼上新的臺北碼後，同事不用做什麼，`tp` 照樣連得上（確認真的走新的埠）
     - GPU 伺服器換了位址：另外開一個轉送程式，在新的位址（127.0.0.14）把連線轉給容器，當作換了位址的 GPU 伺服器。Switch 選「GPU 伺服器的位址改了」以後，兩位同事的登記都改到新的位址，容器埠和來源限制不變，新的臺北碼只有 GPU 伺服器的位址不同。東京跳板貼上新的臺北碼後，兩條通道都通到各自的容器；同事不用做什麼，`tp` 照樣連得上（從轉送程式的記錄確認真的走新的位址）。VM 還在使用舊的 VPN 位址時給的開通碼（舊位址），Switch 拒絕；改了以後再印的開通碼，Switch 和跳板都接受，連線碼和原來相同。最後照同樣的步驟改回原來的位址，也都正常
+    - Switch 的位址輸錯了：Switch 選「這台 Switch 的位址或 SSH 埠改了」輸入錯的位址，新的臺北碼只有 Switch 的位址不同，轉送帳號和已登記的金鑰都沒變；東京跳板貼上這個臺北碼時連不到 Switch，依預設選擇停下，沒有建立通道服務或轉送帳號；Switch 再選一次、輸入正確的位址，臺北碼和原來的完全相同
     - 同事的 `~/.ssh/config` 有會干擾的 `Host *` 設定時，tp 照樣連得上，也不會執行裡面的指令
     - 臺北的位址：整個流程跑完後（包括各種失敗的情況），在東京 Claude Code 伺服器上的檔案、同事的家目錄、那台印出的所有訊息，以及解開後的設定碼和連線碼裡，都找不到 Switch 和 GPU 伺服器的位址，也找不到 Switch 的主機金鑰
     - 斷線：`tp bg` 跑到一半時停掉 Switch，期間 `tp` 以結束碼 255 結束、`tp up` 指出入口沒有在等連線；Switch 恢復後通道自己接回來，`tp` 自己重新連線，任務已經跑完。連線卡住沒有回應時，`tp up` 在 20 秒左右發現並重連
