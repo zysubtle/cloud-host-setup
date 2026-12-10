@@ -473,14 +473,19 @@ def load_site(st):
     if text is not None:
         body = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
         try:
-            return code_decode(body, "SITE")[1]
+            site = code_decode(body, "SITE")[1]
         except CodeError as e:
             raise Fail(f"{path} 有問題：{e}。請東京管理員在這台重新貼上設定碼（tokyo-admin.py claude）") from None
+        if "site" in st and st["site"] != code_encode("SITE", site):
+            st["site"] = code_encode("SITE", site)
+            save_state(st)
+        return site
     if st.get("site"):
         try:
             return code_decode(st["site"], "SITE")[1]
         except CodeError:
             st.pop("site")
+            save_state(st)
     say(f"找不到 {path}（東京管理員用 tokyo-admin.py 放在這裡的設定碼），也可以直接貼上東京管理員給你的設定碼。")
     d = code_read("SITE", "貼上設定碼（直接按 Enter 離開）：")
     if not d:
@@ -583,8 +588,23 @@ def ssh_conf_text(site, acc):
     return "\n".join(lines) + "\n"
 
 
+def has_old_switch_route(path):
+    # 舊版把 Switch 作為獨立的 tp-hop2 主機，也可能在 ProxyJump 中引用它。
+    return bool(re.search(r"^[ \t]*(?:Host|ProxyJump|HostKeyAlias)[\s=]+[^#\r\n]*\btp-hop2\b",
+                          read(path) or "", re.I | re.M))
+
+
+def check_old_ssh_files():
+    paths = [p for p in (CONF + ".bak", CONFIG, CONFIG + ".bak-tp-gpu") if has_old_switch_route(p)]
+    if paths:
+        raise Fail("同事帳號仍可從這些 SSH 檔案讀到舊版 Switch 路線：" + "、".join(paths)
+                   + "。請由管理員將舊路線或備份移至此帳號無權讀取的位置，再重跑安裝。")
+
+
 def setup_ssh(site, acc):
-    if put(CONF, ssh_conf_text(site, acc), backup=".bak"):
+    # 這個檔案可由代碼重建。升級舊路線時不要把 Switch 位址複製到同事可讀的備份。
+    backup = None if has_old_switch_route(CONF) else ".bak"
+    if put(CONF, ssh_conf_text(site, acc), backup=backup):
         ok(f"寫入 {CONF}")
     else:
         ok(f"{CONF} 沒有變動")
@@ -810,6 +830,7 @@ def ensure_claude_md():
 def install():
     say("==== 臺北 GPU（tp）安裝 ====")
     check_tools()
+    check_old_ssh_files()
     st = load_state()
     site = load_site(st)
     say(f"連線路線：這台伺服器 → 東京跳板（{site['hop1']}）→ 你的入口（東京跳板上的通道）→ 臺北 Switch → 你的容器")

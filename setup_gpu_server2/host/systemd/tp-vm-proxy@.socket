@@ -1,12 +1,12 @@
-# 臺北 GPU 伺服器：在 10.41.152.183:<埠> 等 Switch 連進來，交給 tp-vm-proxy@<埠>.service 轉到 VM 的同一個埠。
+# GPU 伺服器在部署時選定的 VPN IPv4 上接收 Switch 連線，並轉到 VM 的同一個埠。
 # 一個同事一個埠，例如：sudo systemctl enable --now tp-vm-proxy@2222.socket
 # 只有 Switch 連得進來（vm-firewall.sh 的規則）；埠要在 /etc/default/tp-vm-firewall 的 PORTS 範圍裡。
-# GPU 伺服器的 IP 不是 10.41.152.183 時，改下面 ListenStream 的位址。
+# taipei-it.py 安裝此範本時填入 VPN IPv4；手動安裝請先依技術手冊產生 unit。
 [Unit]
-Description=tp GPU: listen on 10.41.152.183:%i for the VM
+Description=tp GPU: listen on @GPU_VPN_IP@:%i for the VM
 
 [Socket]
-ListenStream=10.41.152.183:%i
+ListenStream=@GPU_VPN_IP@:%i
 FreeBind=yes
 NoDelay=yes
 

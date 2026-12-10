@@ -1,4 +1,6 @@
-# 臺北 GPU 隔離環境：給臺北 IT 的設定說明
+# 臺北 GPU 隔離環境：技術說明（審核、手動做法、測試）
+
+臺北 IT 平常的操作請看 `手冊-臺北IT.md`，這份不用從頭讀。這裡是審核用的完整說明、腳本每一步的手動做法、驗收項目和測試結果；腳本的訊息提到的章節（例如「版本要求」）也在這裡。
 
 ## 目的
 
@@ -18,10 +20,10 @@
    │ 入口由通道服務 tp-tunnel@<同事> 提供：以帳號 tp-tunnel 執行 ssh -N -L，用跳板為這位同事
    │ 產生的通道金鑰登入 Switch，嚴格核對 Switch 的主機金鑰（來自臺北碼）
    ▼
-臺北 Switch（雲主機）：帳號 tp-relay，只接受東京的出口 IP；每把通道金鑰只能轉送到 10.41.152.183:<這位同事的容器埠>
+臺北 Switch（雲主機）：帳號 tp-relay，只接受東京的出口 IP；每把通道金鑰只能轉送到 <GPU VPN IPv4>:<這位同事的容器埠>
    │ 經原有的 VPN
    ▼
-臺北 GPU 伺服器 10.41.152.183:2222：tp-vm-proxy，只接受 Switch 連進來
+臺北 GPU 伺服器 <GPU VPN IPv4>:2222：tp-vm-proxy，只接受 Switch 連進來
    │ 隔離網路 tp-vm（172.31.251.0/30，只有 GPU 伺服器和 VM 兩個位址）
    ▼
 VM tp-gpu-vm 172.31.251.2:2222（4090 直通）
@@ -37,11 +39,25 @@ SSH 是端到端加密的：東京 Claude Code 伺服器上同事的 ssh 直接�
 
 **入口的終點是同事的容器，不是 Switch**：東京跳板「開通同事」時，會經這位同事的入口取得主機金鑰，確認是開通碼裡他的容器的，才產生給同事的連線碼；同事的 SSH 設定也只認這個容器的主機金鑰。Switch 上，通道金鑰轉送到 Switch 自己的 SSH 埠會被拒絕。
 
-**臺北的位址只放在東京跳板上**：臺北碼和開通碼（含 Switch 的公開 IP、主機金鑰和 GPU 伺服器的內網 IP）交給東京管理員，只貼到東京跳板上的腳本。東京 Claude Code 伺服器、同事和 Claude Code 拿到的設定碼、連線碼、SSH 設定和訊息裡，只有東京跳板的位址和 `127.0.0.1:<入口埠>`，沒有 Switch 和 GPU 伺服器的位址，也沒有 Switch 的主機金鑰，所以也不會傳到 Anthropic。限制：
-- 跳板上的任何帳號，在通道服務執行時，都能用 `ps` 看到 GPU 伺服器的位址和容器埠，用 `ss` 看到 Switch 的位址（作業系統的限制）。跳板上只該有東京管理員可信任的帳號；`README.md` 也要求跳板和 Claude Code 伺服器用不同的機器。
+**在東京端，後端位址只配置在跳板上**。臺北碼和開通碼交給跳板管理員。Claude Code 伺服器部署乾淨的三個程式檔，設定碼只含東京跳板的連線資料；同事的連線碼只含自己的入口埠、帳號和金鑰資料。SSH 的最終主機名稱為跳板的 `127.0.0.1`。GPU 實機的 VPN IPv4 在臺北各管理端輸入，保存在該機的 root 進度檔；它不會寫回發行包。
+
+此處核對的是同事以一般帳號正常操作時，設定和運算通道會提供哪些資料。維護完成後，VM 和容器的防火牆必須生效，容器不得自行連出、取得站點的公網出口或雲端 metadata。實機驗收請由 IT 按「VM 連不出去」及「容器（在 VM 裡）」檢查；另應確認同事的帳號沒有跳板管理權，專案、`/data` 和指令輸出不含部署座標、站點記錄或對應 GPU UUID 的資產表。GPU UUID、時間與往返延遲仍可觀察，若能和外部資料交叉比對，可能推測地點。已公開的舊版本或以前的對話與記錄，也有各自的存取範圍。
+- 跳板上的任何帳號，在通道服務執行時，都能用 `ps` 看到 GPU 伺服器的位址和容器埠，用 `ss` 看到 Switch 的位址（作業系統的限制）。跳板上只該有東京管理員可信任的帳號；`手冊-東京管理員.md` 也要求跳板和 Claude Code 伺服器用不同的機器。
 - 跳板的系統日誌裡有 Switch 的位址（例如通道連不上時的訊息），root 和 `adm`、`systemd-journal` 群組的帳號讀得到。
 
-東京這邊的完整說明在 `README.md` 的「臺北的位址：誰看得到」。
+東京管理員要遵守的事，寫在 `手冊-東京管理員.md` 的「一定要遵守的事」。
+
+### 發行包內的固定 IP 與網段
+
+| 類別 | 位址或網段 | 出現的原因 |
+|---|---|---|
+| VM 隔離網路 | `172.31.251.0/30`、`172.31.251.1`、`172.31.251.2`、`255.255.255.252` | `.1` 是 GPU 主機面向 VM 的介面，`.2` 是 VM。文件和網卡設定也寫成 `172.31.251.1/30`、`172.31.251.2/30`。GPU 的 VPN 介面另行設定。 |
+| Docker 隔離網路 | `172.31.250.0/24`、`172.31.250.1` | 容器網段和 VM 在此網段的閘道。 |
+| 本機回環 | `127.0.0.1`、`::1`、`127.0.0.11`、`127.0.0.14` | 本機通道與檢查、Docker 容器內的 DNS，以及舊版模擬換址的測試紀錄。 |
+| 監聽與輸入檢查 | `0.0.0.0`、`0.0.0.0/8` | 全介面監聽的表示法，以及 VPN 位址驗證要排除的網段。 |
+| DNS 與設定檢查 | `192.0.2.1`、`192.0.2.0/24` | 容器的無外部解析 DNS 設定和檢查範圍。`sshd -T` 也用範例來源作本機設定比對。 |
+| 操作範例 | `10.0.0.5`、`10.1.2.0/24`、`10.20.0.15`、`198.51.100.0/28`、`203.0.113.5`、`203.0.113.10` | 來源、目的地或網段的示範。Switch 的連線位址由管理員輸入。 |
+| 隔離驗收 | `1.1.1.1`、`169.254.169.254` | 測試容器能否連往外網或常見的雲端 metadata 服務。 |
 
 **請注意**：Claude 會讀取容器裡的檔案和指令輸出，這些內容會經由東京的 Claude Code 伺服器傳到 Anthropic 處理。這是設計本身，不是漏洞。所以容器裡只能放可以交給 Claude 處理的程式碼和資料；要放進 `/data` 的資料請先核准。
 
@@ -105,15 +121,15 @@ SSH 是端到端加密的：東京 Claude Code 伺服器上同事的 ssh 直接�
 
 臺北 IT、東京管理員、每位同事各執行一支互動式腳本。需要對方的資料時，腳本會停下來，等你貼上對方給的一行「代碼」；輪到你提供資料時，腳本會印出代碼，請交給對方。
 
-| 機器 | 誰 | 執行 | 說明 |
+| 機器 | 誰 | 執行 | 操作手冊 |
 |---|---|---|---|
-| 臺北 Switch（雲主機，Ubuntu 22.04） | 臺北 IT | `sudo python3 -I taipei-it.py switch` | 本文件 |
-| 臺北 GPU 伺服器（Ubuntu 22.04） | 臺北 IT | `sudo python3 -I taipei-it.py gpu` | 本文件 |
-| VM tp-gpu-vm（Ubuntu 24.04） | 臺北 IT | 從 GPU 伺服器登入 VM，執行 `sudo python3 -I taipei-gpu/taipei-it.py vm`（GPU 伺服器的腳本最後會印出完整指令） | 本文件 |
-| 建置用的電腦（可以上網、沒有內部資料） | 臺北 IT | `python3 -I taipei-it.py build`（不用 sudo） | 本文件 |
-| 東京跳板（Ubuntu 24.04） | 東京管理員 | `sudo python3 -I tokyo-admin.py jump` | `README.md` |
-| 東京 Claude Code 伺服器（Ubuntu 24.04） | 東京管理員 | `sudo python3 -I tokyo-admin.py claude` | `README.md` |
-| 東京 Claude Code 伺服器 | 每位同事 | `python3 /opt/tp-gpu/install-tp.py`（用自己的帳號） | `README.md` |
+| 臺北 Switch（雲主機，Ubuntu 22.04） | 臺北 IT | `sudo python3 -I taipei-it.py switch` | `手冊-臺北IT.md` |
+| 臺北 GPU 伺服器（Ubuntu 22.04） | 臺北 IT | `sudo python3 -I taipei-it.py gpu` | `手冊-臺北IT.md` |
+| VM tp-gpu-vm（Ubuntu 24.04） | 臺北 IT | 從 GPU 伺服器登入 VM，執行 `sudo python3 -I taipei-gpu/taipei-it.py vm`（GPU 伺服器的腳本最後會印出完整指令） | `手冊-臺北IT.md` |
+| 建置用的電腦（可以上網、沒有內部資料） | 臺北 IT | `python3 -I taipei-it.py build`（不用 sudo） | `手冊-臺北IT.md` |
+| 東京跳板（Ubuntu 24.04） | 東京管理員 | `sudo python3 -I tokyo-admin.py jump` | `手冊-東京管理員.md` |
+| 東京 Claude Code 伺服器（Ubuntu 24.04） | 東京管理員 | `sudo python3 -I tokyo-admin.py claude` | `手冊-東京管理員.md` |
+| 東京 Claude Code 伺服器 | 每位同事 | `python3 /opt/tp-gpu/install-tp.py`（用自己的帳號） | `手冊-同事.md` |
 
 ### 代碼
 
@@ -132,7 +148,7 @@ SSH 是端到端加密的：東京 Claude Code 伺服器上同事的 ssh 直接�
 | 申請碼 | 東京管理員（東京跳板） | 臺北 IT（VM） | 同事的名稱和 SSH 公開金鑰，以及東京跳板為這位同事產生的通道金鑰（公開金鑰） |
 | 開通碼 | 臺北 IT（VM） | 臺北 IT（Switch），再交給東京管理員（東京跳板） | 申請碼的內容，加上 GPU 伺服器的位址、這位同事的容器埠、容器的主機金鑰和帳號 |
 
-東京管理員和同事之間另外還有同事碼、設定碼、連線碼，臺北 IT 不會用到（見 `README.md`）。這三種都沒有臺北的位址。
+東京管理員和同事之間另外還有同事碼、設定碼、連線碼，臺北 IT 不會用到（見 `手冊-東京管理員.md`）。這三種都沒有臺北的位址。
 
 整個流程：
 
@@ -155,7 +171,7 @@ SSH 是端到端加密的：東京 Claude Code 伺服器上同事的 ssh 直接�
 | `relay/setup-relay.sh` | Switch、東京跳板 | 建立只能轉送的帳號 tp-relay（兩支設定腳本都用它） |
 | `host/` | GPU 伺服器 | VM 的隔離網路和 cloud-init、防火牆 `vm-firewall.sh`、設定檢查 `tp-vm-check.py`、libvirt hook `tp-gpu-vm`、systemd 服務（`tp-vm-guard`、`tp-vm-proxy@`） |
 | `container/` | VM 裡 | 容器的映像、compose 範本、sshd 設定、防火牆 `firewall.sh`、設定檢查 `check-containers.py`、systemd 服務 |
-| `tokyo/` | 東京 Claude Code 伺服器、東京跳板 | `tp` 指令、同事的安裝腳本 `install-tp.py`；`systemd/`：東京跳板上的通道服務 `tp-tunnel@.service`。說明在 `README.md` |
+| `tokyo/` | 東京 Claude Code 伺服器、東京跳板 | `tp` 指令、同事的安裝腳本 `install-tp.py`；`systemd/`：東京跳板上的通道服務 `tp-tunnel@.service`。說明在 `手冊-東京管理員.md`、`手冊-同事.md` |
 
 ## 隔離方式（審核清單）
 
@@ -164,7 +180,7 @@ SSH 是端到端加密的：東京 Claude Code 伺服器上同事的 ssh 直接�
 | 環節 | 做法 | 設定在 |
 |---|---|---|
 | 東京跳板 | tp-relay 只用金鑰登入，只能從東京 Claude Code 伺服器登入。每位同事的金鑰只能轉送到他自己的入口（跳板本機的 `127.0.0.1:<22000+容器埠>`），轉送到 Switch、GPU 伺服器或別人的入口都會被拒絕。不能開 shell、執行指令、用 SFTP、轉送 SSH agent 或反向轉送 | `relay/setup-relay.sh`（東京管理員） |
-| 東京跳板的通道服務 | 每位同事一個 `tp-tunnel@<名稱>`，以沒有特權的系統帳號 tp-tunnel（不能登入）執行 `ssh -N -L 127.0.0.1:<入口埠>:10.41.152.183:<容器埠> tp-switch`，用這位同事專用的通道私鑰登入 Switch。嚴格核對 Switch 的主機金鑰（只認臺北碼裡的，不用系統的 known_hosts）、不用也不轉送 SSH agent，入口開不起來就結束。斷線後 10 秒重試同一條路線，沒有別的路線。Switch 的位址、主機金鑰和通道私鑰在 `/etc/tp-tunnel`（只有 root 和 tp-tunnel 能讀） | `tokyo/systemd/tp-tunnel@.service`、`tokyo-admin.py`（東京管理員） |
+| 東京跳板的通道服務 | 每位同事一個 `tp-tunnel@<名稱>`，以沒有特權的系統帳號 tp-tunnel（不能登入）執行 `ssh -N -L 127.0.0.1:<入口埠>:<GPU VPN IPv4>:<容器埠> tp-switch`，用這位同事專用的通道私鑰登入 Switch。嚴格核對 Switch 的主機金鑰（只認臺北碼裡的，不用系統的 known_hosts）、不用也不轉送 SSH agent，入口開不起來就結束。斷線後 10 秒重試同一條路線，沒有別的路線。Switch 的位址、主機金鑰和通道私鑰在 `/etc/tp-tunnel`（只有 root 和 tp-tunnel 能讀） | `tokyo/systemd/tp-tunnel@.service`、`tokyo-admin.py`（東京管理員） |
 | Switch | tp-relay 只用金鑰登入，只能從東京的出口 IP 登入（雲端防火牆也只開放這個 IP）。登記的是東京跳板的通道金鑰（不是同事自己的金鑰），每把只能轉送到這位同事在 GPU 伺服器上的容器埠，轉送到 Switch 自己的 SSH 埠或別人的容器埠都會被拒絕。不能開 shell、執行指令、用 SFTP、轉送 SSH agent 或反向轉送 | `relay/setup-relay.sh` |
 | GPU 伺服器的入口 | 2222–2299 埠只接受 Switch 的來源 IP。每個埠由 tp-vm-proxy 轉到 VM 的同一個埠。轉送程式以臨時帳號執行，沒有任何特權，只能開網路連線 | `host/vm-firewall.sh`、`host/systemd/tp-vm-proxy@.*` |
 | 加密 | 東京 Claude Code 伺服器和容器之間是一條端到端的 SSH 連線，由 Claude Code 伺服器核對容器的主機金鑰；東京跳板和 Switch 之間是通道服務的 SSH 連線，由跳板核對 Switch 的主機金鑰。中間各站只轉送加密後的資料 | SSH 的 ProxyJump、`ssh -L` |
@@ -210,70 +226,20 @@ SSH 是端到端加密的：東京 Claude Code 伺服器上同事的 ssh 直接�
     - fail2ban：加進 `ignoreip`。
     - OpenSSH 9.8 以上：在 sshd 的全域設定（不是 Match 區塊裡）加 `PerSourcePenaltyExemptList <東京的出口 IP>`。
     - 東京跳板也一樣（同事都從 Claude Code 伺服器的 IP 連過來），由東京管理員處理。
-    - 移除同事時，請東京管理員先在東京跳板移除，再在 Switch 移除（見「日常維護」）。
+    - 移除同事時，請東京管理員先在東京跳板移除，再在 Switch 移除（見 `手冊-臺北IT.md` 的「移除同事」）。
 - **VM 裡**：
   - **NVIDIA Container Toolkit**：1.17.8 以上。修正 CVE-2024-0132、CVE-2025-23266、CVE-2025-23267。
   - **runc**：1.2.8、1.3.3 或 1.4.0 以上，修正 CVE-2025-31133、CVE-2025-52565、CVE-2025-52881。runc 隨 containerd.io 套件安裝，用 `runc --version` 查看。
   - **Docker Engine 和 compose 外掛**：目前仍有安全更新的版本，至少 26.0.2。這份設定用到 compose 的 `cgroup`、`pull_policy`、`build.network`。
   - **Linux 核心、NVIDIA 驅動**：裝最新的安全更新。驅動支援的 CUDA 版本（`nvidia-smi` 右上角的 CUDA Version）不能低於映像和 PyTorch 用的版本，預設是 12.6。
 
-## 前置需求
+## 手動做法（對照腳本的每一步）
 
-1. **GPU 伺服器的 BIOS**：開啟 Intel VT-x 和 VT-d（AMD 是 SVM 和 IOMMU），以及 Above 4G Decoding。Resizable BAR 先關掉，它是直通時常見的問題來源。
-2. **顯示**：盡量讓 GPU 伺服器用主機板內建的顯示或 BMC。4090 是開機顯示卡時，直通比較容易出問題，開機後主機螢幕也會沒有畫面（見「4090 是開機顯示卡」）。
-3. **記憶體**：直通 GPU 的 VM 執行時，它的記憶體整塊鎖住，GPU 伺服器不能再用。GPU 伺服器的記憶體要夠分給 VM（例子用 64 GB），再留至少 16 GB 給 GPU 伺服器自己。
-4. **磁碟**：`/var/lib/libvirt/images` 要有空間放 VM 的磁碟。例子用 500 GB，要放 Docker 映像、同事的專案和輸出。
-5. **網路**：
-   - Switch 經 VPN 連得到 10.41.152.183 的 2222–2299/tcp，中間的防火牆要開。
-   - GPU 伺服器連得到 archive.ubuntu.com、security.ubuntu.com、download.docker.com、nvidia.github.io（安裝和更新 VM 時用），以及 cloud-images.ubuntu.com（建立 VM 時下載 Ubuntu 的映像）。GPU 伺服器自己也要能用 apt 安裝套件。
-6. **建置用的電腦**：一台可以上網、沒有內部資料的 Linux（x86_64，裝 Docker 和 Python 3，不需要 GPU），用來建置共用映像。
-7. **IT 的 SSH 金鑰**：登入 VM 用的 ed25519 公開金鑰。
-8. **東京碼**：東京管理員在東京跳板上產生，裡面是東京的出口 IP（Switch 看到的東京來源 IP）。
-9. **BMC 或主控台、維護時段**：GPU 直通要重新開機，開機參數出問題時，GPU 伺服器可能開不了機或連不上網路。請先確認可以用 BMC（iDRAC、iLO、IPMI 等）或實體主控台操作，並約好維護時段，通知會受影響的人。
+用 `taipei-it.py` 設定時，不用照這裡做：操作步驟見 `手冊-臺北IT.md`。下面「臺北 Switch」到「開機與自動檢查」各節，是腳本每一步做的事，也是手動的做法；審核和排除問題時請對照。
 
-## 用腳本設定
-
-把**整個設定包資料夾**複製到 Switch、GPU 伺服器和建置用的電腦上，在那個資料夾執行 `taipei-it.py`。VM 裡的設定包，GPU 伺服器的腳本最後會告訴你怎麼複製進去。
-
-- **GPU 伺服器的 IP**：不是 10.41.152.183 時，先改 `taipei-it.py` 開頭的 `SERVER`，每台機器上的都要改成一樣。腳本安裝 `tp-vm-proxy@.socket` 時會換成這個位址。
-- **一步一步做**：每一步執行前，會先說明要改什麼並詢問；執行的指令和結果記在 `/var/log/tp-gpu-setup.log`。
-- **會停下來的時候**：需要別人的代碼，或要重新開機時。進度存在 `/var/lib/tp-gpu-setup/`，之後再執行同一個指令，就從停下來的地方繼續。
-- **都做完之後再執行**：會出現這台機器的選單，例如新增同事、檢查。
-- **後面各節**：「臺北 Switch」到「VM 裡：建立第一個容器」是腳本每一步做的事，也是手動的做法。用腳本的話不用照著執行，審核和排除問題時請對照。
+- 腳本執行的指令和結果，記在每台機器的 `/var/log/tp-gpu-setup.log`；進度存在 `/var/lib/tp-gpu-setup/`。
 - **VM 上不要混用手動和腳本**：腳本依 `/srv/tp-gpu/users.json` 產生 `/srv/tp-gpu/build/compose.yaml`，手動加的 service 會被覆寫。東京跳板也需要 VM 上的腳本產生的開通碼。
-
-### 順序
-
-1. **Switch**：`sudo python3 -I taipei-it.py switch`
-   1. 貼上東京管理員給的**東京碼**。腳本用 `relay/setup-relay.sh` 建立轉送帳號 tp-relay：只能從東京的出口 IP 登入，只能轉送到 10.41.152.183 的 2222–2299 埠（之後登記每位同事時，再把每把通道金鑰限制到一個埠）。
-   2. 輸入東京連到這台用的位址（公開 IP）和 SSH 埠。腳本印出**臺北碼**（這台的公開 IP、SSH 埠和主機金鑰，GPU 伺服器的位址和容器埠的範圍），只交給東京管理員：它只貼到東京跳板上的腳本，跳板用它設定通道服務、核對這台的主機金鑰。
-      - 用主機名稱時要全部小寫（腳本只收小寫）。這個名稱只能解析到 IPv4，不要有 AAAA 記錄：東京跳板經 IPv6 連過來的話，來源不是東京碼裡的出口 IP，會被拒絕。
-   3. 自己設定雲端防火牆（安全群組）：SSH 只開放給東京的出口 IP，以及你們管理 Switch 用的位址。
-2. **建置用的電腦**：`python3 -I taipei-it.py build`。選 CUDA 版本後建置共用映像，存成 `tp-gpu-base.tar.gz`，印出它的 SHA-256。把檔案搬到 GPU 伺服器。這一步什麼時候做都可以，在 VM 的「載入共用映像」之前做好就好。
-3. **GPU 伺服器**：`sudo python3 -I taipei-it.py gpu`
-   1. 確認這台有 10.41.152.183、CPU 支援虛擬化，安裝套件。
-   2. GPU 直通：找出 4090 的所有功能，顯示它目前的驅動和正在用它的程式（開著 `/dev/nvidia*` 的程式），請你確認要把這張卡只給 VM 用（預設是「否」）、BIOS 設定好了，再寫入開機參數和 vfio 設定。4090 是開機顯示卡時會提醒（見「4090 是開機顯示卡」）。接著問要不要現在重新開機（預設是「否」）：請先準備好 BMC 或主控台。重新開機後再執行同一個指令，腳本確認 4090 由 vfio-pci 接管，而且它的 IOMMU 群組裡沒有其他裝置。
-   3. 停用 libvirt 預設的 NAT 網路 default（有別的 VM 接在上面時不動它，只說明），建立隔離網路 tp-vm。
-   4. 找 SWITCH_IP：選「現在偵測」，再到 Switch 上執行 `taipei-it.py`，選「送出測試連線」，GPU 伺服器會用 tcpdump 看到來源位址。Switch 的設定還沒做完（例如還在等東京碼）、看不到選單時，在 Switch 上執行 `nc -vz -w 5 10.41.152.183 2222` 也一樣。已經知道 SWITCH_IP 的話，也可以直接輸入。
-   5. 先確認 2222–2299 埠沒有別的程式在用（有的話列出是哪些程式，停下來）。再安裝防火牆、libvirt hook、每分鐘的檢查，開啟全部轉送埠，設定關機時先正常關閉 VM。關機的設定（`/etc/default/libvirt-guests`）是整台共用的：這台有其他 VM 時，腳本會提醒它們關機時也會改成正常關閉。
-   6. 下載 Ubuntu 24.04 雲端映像，驗證簽章和雜湊值後做成 VM 的磁碟（會問磁碟大小）。
-   7. 建立 VM：問 IT 登入 VM 用的公開金鑰、VM 的記憶體（會整塊鎖住；GPU 伺服器剩不到 16 GB 時會提醒）和 CPU 數。
-   8. 等 VM 開機，印出 VM 的主機金鑰指紋，以及把設定包和共用映像複製進 VM、開維護連線登入 VM 的指令。
-4. **VM**：在 GPU 伺服器上，用上一步印出的指令登入 VM，並執行 `sudo python3 -I taipei-gpu/taipei-it.py vm`。
-   1. 經維護連線安裝 NVIDIA 驅動、Docker、NVIDIA Container Toolkit，然後重新開機。
-   2. 重新開機後再登入（不需要維護連線），確認各軟體符合「版本要求」。
-   3. 載入共用映像：輸入檔案位置和建置用的電腦印出的 SHA-256，相同才載入，並試跑一次 `nvidia-smi`。
-   4. 把 `container/` 放到 `/srv/tp-gpu/build`，問每個容器的記憶體上限，套用防火牆，安裝 systemd 服務。
-
-接著每位同事照「新增同事」登記。
-
-### 選單
-
-| 機器 | 選單 |
-|---|---|
-| Switch | 登記同事（貼上開通碼）、移除同事、列出已登記的同事、檢查設定、送出測試連線、再印一次臺北碼（會重新讀這台的主機金鑰，和上次不同時提醒）、東京的出口 IP 改了（貼上新的東京碼）、這台 Switch 的位址或 SSH 埠改了（重新產生臺北碼） |
-| GPU 伺服器 | 檢查（防火牆、VM 的設定、轉送埠）、再印一次進 VM 的指令、重新找 SWITCH_IP |
-| VM | 新增同事（貼上申請碼）、移除同事、列出同事和容器、再印一次開通碼、檢查（防火牆、容器設定）、換新的共用映像、更新 VM 的套件、設定 `/data`、改每個容器的資源上限（記憶體、CPU） |
+- 互動式腳本首次要求輸入 GPU 的 VPN IPv4。手動執行以下指令時，請在用到 GPU 位址的管理端終端機執行 `read -r GPU_VPN_IP` 並輸入實際 IPv4。東京 Claude Code 伺服器與同事端無須這個變數。
 
 ## 臺北 Switch
 
@@ -281,7 +247,7 @@ SSH 是端到端加密的：東京 Claude Code 伺服器上同事的 ssh 直接�
 
 ```sh
 # 1. 建立轉送帳號 tp-relay：只能從東京的出口 IP 登入（多個用逗號分開），只能轉送到 GPU 伺服器的 2222–2299 埠
-sudo sh setup-relay.sh setup --from <東京的出口 IP> 10.41.152.183:2222-2299
+sudo sh setup-relay.sh setup --from <東京的出口 IP> "${GPU_VPN_IP:?}:2222-2299"
 # 2. 印出 Switch 的 SSH 主機金鑰（臺北碼裡的主機金鑰就是它）
 sudo sh setup-relay.sh hostkey
 # 3. 檢查設定是否都生效
@@ -302,15 +268,15 @@ sudo sh setup-relay.sh check
 # GPU 伺服器上：
 sudo tcpdump -ni any -c 3 'tcp dst port 2222'
 # 同時在 Switch 上（連不上沒關係，只是要讓 GPU 伺服器看到封包）：
-nc -vz -w 5 10.41.152.183 2222
+nc -vz -w 5 "${GPU_VPN_IP:?}" 2222
 ```
 
-tcpdump 印出的 `IP <位址>.<埠> > 10.41.152.183.2222` 裡，`<位址>` 就是 SWITCH_IP。如果這是 VPN 的共用位址，也就是其他 VPN 使用者連過來也是這個位址，請看「保證什麼、不保證什麼」的「來源 IP 檢查的限制」。
+tcpdump 印出的 `IP <來源位址>.<來源埠> > <GPU VPN IPv4>.2222` 裡，來源位址就是 SWITCH_IP。如果 VPN 會讓多人共用來源位址，請看「保證什麼、不保證什麼」的「來源 IP 檢查的限制」。
 
 每位同事要登記一次。登記的是東京跳板為這位同事產生的**通道金鑰**（不是同事自己的金鑰），讓它只能轉送到這位同事的容器埠。用腳本時，在選單選「登記同事」，貼上 VM 印出的開通碼，再把開通碼交給東京管理員。手動的話，`<通道公開金鑰>` 請東京管理員提供（在跳板上執行 `sudo ssh-keygen -y -f /etc/tp-tunnel/keys/<名稱>` 印出的一行）：
 
 ```sh
-sudo sh setup-relay.sh add <名稱> 10.41.152.183:<埠> '<通道公開金鑰>'
+sudo sh setup-relay.sh add <名稱> "${GPU_VPN_IP:?}:<埠>" '<通道公開金鑰>'
 sudo sh setup-relay.sh list              # 每把金鑰只能轉送到自己的埠
 ```
 
@@ -413,7 +379,28 @@ sudo systemctl restart libvirtd             # 第一次放 hook 後要重新啟�
 
 # 每分鐘的檢查，以及轉送埠的 systemd 檔
 sudo install -o root -g root -m 644 host/systemd/tp-vm-guard.service host/systemd/tp-vm-guard.timer \
-  'host/systemd/tp-vm-proxy@.service' 'host/systemd/tp-vm-proxy@.socket' /etc/systemd/system/
+  'host/systemd/tp-vm-proxy@.service' /etc/systemd/system/
+# 先用部署值產生 socket unit；原始範本保留 @GPU_VPN_IP@。
+sudo python3 -I - "${GPU_VPN_IP:?}" <<'PY'
+import ipaddress
+import os
+from pathlib import Path
+import sys
+
+ip = ipaddress.IPv4Address(sys.argv[1])
+if (ip in ipaddress.IPv4Network("0.0.0.0/8") or ip in ipaddress.IPv4Network("172.31.251.0/30")
+        or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved):
+    raise SystemExit("請使用 GPU 的 VPN 單播 IPv4")
+name = "tp-vm-proxy@.socket"
+src = (Path("host/systemd") / name).read_text()
+if "ListenStream=@GPU_VPN_IP@:%i" not in src.splitlines():
+    raise SystemExit("socket 範本版本不符")
+dst = Path("/etc/systemd/system") / name
+tmp = dst.with_suffix(".new")
+tmp.write_text(src.replace("@GPU_VPN_IP@", str(ip)))
+tmp.chmod(0o644)
+os.replace(tmp, dst)
+PY
 sudo systemctl daemon-reload
 sudo systemctl enable --now tp-vm-guard.timer
 ```
@@ -473,17 +460,17 @@ cloud-init status --wait                  # status: done
 lspci -nn | grep -i nvidia                # 看得到 4090（還沒裝驅動）
 ```
 
-IT 的私鑰不想放在 GPU 伺服器上時，可以在自己的電腦執行 `ssh -J <你在 GPU 伺服器的帳號>@10.41.152.183 tpadmin@172.31.251.2`。
+IT 的私鑰不想放在 GPU 伺服器上時，可以在自己的電腦執行 `ssh -J <你在 GPU 伺服器的帳號>@"${GPU_VPN_IP:?}" tpadmin@172.31.251.2`。
 
 ### 4. 轉送埠
 
 每位同事一個埠（user1 是 2222）。一次把 2222–2299 全部開好，之後新增同事就不用再動 GPU 伺服器。沒有容器的埠，連線會被 VM 拒絕。
 
 ```sh
-# GPU 伺服器的 IP 不是 10.41.152.183 時，先改 tp-vm-proxy@.socket 的 ListenStream
+# 先確認已用上節的實際 VPN 位址產生 tp-vm-proxy@.socket
 sudo systemctl enable --now $(seq -f 'tp-vm-proxy@%g.socket' 2222 2299)
 # GPU 伺服器有啟用 ufw 時，放行 Switch 連到這些埠
-sudo ufw allow proto tcp from <SWITCH_IP> to 10.41.152.183 port 2222:2299
+sudo ufw allow proto tcp from <SWITCH_IP> to "${GPU_VPN_IP:?}" port 2222:2299
 ```
 
 ## VM 裡：驅動、Docker、映像
@@ -604,6 +591,9 @@ rm tp-gpu-base.tar.gz                    # 載入後就可以刪掉，省下 VM 
 - 腳本用 `/srv/tp-gpu/users.json` 記錄每位同事的編號、名稱、埠、UID 和公開金鑰，以及記憶體、CPU 上限和 `/data`。
 - 每次新增或移除同事、改上限或 `/data` 時，依它重新產生 `/srv/tp-gpu/build/compose.yaml`：設定包的 `compose.yaml` 是範本，每位同事一段 service。
 - 所以用腳本時，不要手動修改 `/srv/tp-gpu/build/compose.yaml`。
+- 「新增同事」貼上申請碼時，腳本分配編號 N、埠（2222 起）、UID（61001 起，確認 VM 上沒有這個 UID 的帳號），建立 `/srv/tp-gpu/userN` 的 workspace、state、keys；把同事自己的公開金鑰寫入 `authorized_keys`（通道金鑰不會放進容器）；只建置並啟動這一個容器（不中斷其他人），執行 `check-containers.py`；讀取容器的 SSH 主機金鑰，印出開通碼。GPU 伺服器的轉送埠和防火牆在設定時已經涵蓋所有容器，不用改。
+- 同一個名稱再貼一次申請碼、同事的金鑰相同時：再印一次開通碼；`authorized_keys` 被改過的話，順便寫回登記的金鑰；東京跳板換了通道金鑰時，腳本會說明，請用新的開通碼在 Switch 重新登記。
+- Switch 的「登記同事」登記的是開通碼裡的通道金鑰，只能轉送到這位同事的容器埠。
 
 手動的話，在 VM 裡執行：
 
@@ -773,7 +763,7 @@ table inet tp_gpu {
   任何一步失敗，VM 就不會啟動。
 - **這台的其他 VM**：hook 也會檢查它們，但只在確定它接到 tp-vm 網路時才擋下。檢查程式本身出錯（例如 `/srv/tp-vm` 的檔案權限不對）時，只擋 tp-gpu-vm，不影響其他 VM 啟動。
 - **每分鐘一次**：`tp-vm-guard.timer` 執行 `tp-vm-guard.service`。它會在規則被刪除或改動時重新套用防火牆，再檢查 VM 正在執行的設定、tp-vm 網路，以及 tpvm0 上接了什麼。任何一步失敗就把 VM 關掉（`virsh destroy`）。VM 不會自動重新啟動；修正後執行 `sudo virsh start tp-gpu-vm`。紀錄在 `journalctl -u tp-vm-guard.service`。
-- **轉送埠**：`tp-vm-proxy@<埠>.socket` 開機就聽 10.41.152.183 的這個埠，有連線時才啟動轉送程式。
+- **轉送埠**：`tp-vm-proxy@<埠>.socket` 開機就聽 部署時選定的 VPN IPv4 的這個埠，有連線時才啟動轉送程式。
 - **關機時**：libvirt-guests 先正常關閉 VM（`ON_SHUTDOWN=shutdown`）。
 - `tp-vm-check.py` 防的是設定錯誤，例如有人在 virt-manager 裡幫 VM 加了 GPU 伺服器的資料夾、把網路改成 NAT、把 VNC 開在 0.0.0.0、多直通了一個裝置。它不是用來防有 root 權限、故意繞過的人。
 
@@ -795,6 +785,65 @@ table inet tp_gpu {
   - 其他：`restart`、資源上限
   - 檔案權限：設定包裡的檔案和 `/etc/default/tp-gpu-firewall` 只有 root 能修改
 - **唯讀系統檔案的例外**：如果 GPU 容器因為系統檔案唯讀而啟動不了，可以先把 `compose.yaml` 的 `read_only` 改成 `false`，並在 `/etc/default/tp-gpu-firewall` 加上 `ALLOW_WRITABLE_ROOTFS=yes`。照 runc 執行 NVIDIA hook 的順序，理論上不會發生，但沒有實測過。發生的話也請告訴我們。
+
+## 東京端的細節
+
+東京管理員和同事的操作見 `手冊-東京管理員.md`、`手冊-同事.md`。這一節是 `tokyo-admin.py`、`install-tp.py` 和 `tp` 實際做的事，審核和排除問題時參考。
+
+### 東京跳板（`tokyo-admin.py jump`）
+
+貼上臺北碼時，腳本先從跳板連到 Switch，確認主機金鑰和臺北碼裡的相同，問過以後設定：
+
+- **通道服務的帳號和設定**：系統帳號 `tp-tunnel`（不能登入、沒有家目錄）和資料夾 `/etc/tp-tunnel`（資料夾 750、檔案 640、私鑰 600）。Switch 的位址、主機金鑰（`known_hosts`），以及每位同事的通道私鑰（`/etc/tp-tunnel/keys/<名稱>`），都只放在這裡，只有 root 和 `tp-tunnel` 能讀。
+- **通道服務 `tp-tunnel@.service`**（systemd）：開通同事時才為那位同事啟動。以 `tp-tunnel` 帳號執行 `ssh -N -L 127.0.0.1:<入口埠>:<GPU 伺服器>:<容器埠> tp-switch`：嚴格核對 Switch 的主機金鑰，不用 ssh-agent，轉送開不起來就結束，斷線後 10 秒重連；通道卡住、沒有回應時約 45 秒後發現，關掉重連。
+- **轉送帳號 `tp-relay`**（`relay/setup-relay.sh`）：只能從 Claude Code 伺服器登入，只能轉送到跳板本機的入口埠（`127.0.0.1:24222`–`24299`，也就是 22000 加上容器埠）；每位同事的金鑰再限制到自己的入口埠。腳本比對 root 和其他帳號在套用前後的 sshd 有效設定，有任何不同就還原，不重新載入 sshd。
+- 入口埠只聽 `127.0.0.1`，別的機器連不到。跳板上的帳號都連得到每位同事的入口，也就是每位同事容器的 SSH 埠；容器只接受那位同事的金鑰，所以連得到也登不進去。
+
+「開通同事」時，腳本：
+
+1. 確認開通碼和登記的同事相同（名稱、同事的金鑰、通道金鑰），GPU 伺服器和臺北碼裡的相同，容器埠在臺北碼的範圍內、沒有分給別人；
+2. 啟動這位同事的通道 `tp-tunnel@<名稱>`；
+3. 經入口取得主機金鑰，確認是開通碼裡這位同事的容器的，不是 Switch 或別台；
+4. 確認了才在 `tp-relay` 登記同事的金鑰（只能轉送到這位同事的入口），印出連線碼。沒通的話不登記、不產生連線碼，並停掉剛啟動的通道。
+
+「臺北碼換了」：先核對新的 Switch 的主機金鑰，再用新的設定重新啟動每位同事的通道，確認都通到各自的容器。設定碼和連線碼不變。
+
+「檢查設定」：從跳板連到 Switch 核對主機金鑰，檢查通道服務的設定檔，對每位同事，經那位同事的入口確認通到那位同事的容器；沒通的從通道的記錄（`journalctl -u tp-tunnel@<名稱>`）說明原因，最後問要不要重新啟動沒通的通道再試一次。
+
+**臺北的位址在跳板上的哪裡**：`/etc/tp-tunnel/`（root 和 `tp-tunnel`）；`/var/lib/tp-gpu-setup/tokyo-jump.json`、`/var/log/tp-gpu-setup.log`（只有 root）；系統日誌（root 和 `adm`、`systemd-journal` 群組）；跳板上的任何帳號用 `ps`、`ss` 看得到（見「目的」）。上一版有兩個間接的線索，這一版都沒有了：設定碼裡不再有 Switch 的主機金鑰（之前可能拿它到網路掃描服務查出 IP），同事的 SSH 設定裡也不再有 GPU 伺服器的內網 IP。
+
+### 東京 Claude Code 伺服器（`tokyo-admin.py claude`）
+
+確認有 `ssh`、`rsync`，貼上設定碼後從這台連到跳板核對主機金鑰，把 `install-tp.py`、`tp` 和設定碼放到 `/opt/tp-gpu`（只有 root 能修改）。設定包資料夾本身也要只有管理員能修改：別的帳號改得到時，腳本拒絕，並印出修正的指令。
+
+### 同事的安裝腳本（`install-tp.py`）
+
+- 產生專用金鑰 `~/.ssh/tp_gpu_ed25519`（沒有密碼：Claude Code 斷線後要能自己重連），印出同事碼。
+- 貼上連線碼後：寫好 `~/.ssh/tp-gpu.conf`（主機別名 `tp-gpu`，經跳板（`ProxyJump`，別名 `tp-hop1`）連到 `127.0.0.1:<入口埠>`；這個 `127.0.0.1` 是跳板自己），只認跳板和容器的主機金鑰（`~/.ssh/tp-gpu.known_hosts`），不轉送 agent、X11 和任何連接埠；在 `~/.ssh/config` 的第一行加上 `Include`（放第一行，同事自己的 `Host *` 設定才蓋不掉）。
+- 經跳板連到容器測試，也看容器裡看不看得到 GPU。連不上時說明卡在哪裡（東京跳板、入口、容器）和該找誰。
+- 安裝 `~/.local/bin/tp`，設定 PATH，在 `~/.claude/CLAUDE.md` 的 `<!-- >>> tp-gpu >>> -->` 和 `<!-- <<< tp-gpu <<< -->` 之間寫好給 Claude Code 的規則：只有需要 GPU 或長時間運算時才用 `tp`；每個專案第一次用時先 `tp info`、問同事、同意後才 `tp sync`；超過 1 分鐘用 `tp bg`；只印摘要；連不上時執行一次 `tp up`，還是不通就停下來，不改 SSH 設定、不重產金鑰。
+- 可以重複執行，沿用同事的金鑰。一般更新會視情況保留 `tp-gpu.conf.bak`、`config.bak-tp-gpu`、`~/.claude/CLAUDE.md.bak-tp-gpu-<時間>`。升級含舊版 `tp-hop2` 的套件專用 SSH 設定會直接重建，避免另存含 Switch 位址的副本。若通用 SSH 設定或上述 SSH 備份已含舊路線，安裝程式會列出檔名並暫停，請管理員將舊路線移到同事讀不到的位置。
+
+### `tp` 的規則
+
+- **專案根目錄**：從目前的資料夾往上找到的第一個有 `.tp-project` 檔的資料夾；沒有的話是 git 的根目錄；不是 git 專案就是目前的資料夾。容器裡的位置是 `/workspace/<專案根目錄的名稱>`（`.tp-project` 的第一行可以指定另一個名稱）。家目錄本身不能當專案根目錄。兩個不同的資料夾同名時，第二個被拒絕；同一個專案搬了位置，確認後執行 `tp sync --moved`。
+- **同步**：只從東京到容器，以東京為準。還沒 `tp sync` 過的資料夾，`tp run`、`tp bg`、`tp push` 等都會拒絕。東京刪掉的檔案，容器裡會留著（`tp prune` 列出，`--yes` 才刪）。
+- **不會自動同步**：任何一層的 `.git .venv __pycache__ .DS_Store .claude`；機密檔案 `.env`、`.env.*`、`*.pem`、`id_rsa*`、`id_ecdsa*`、`id_ed25519*`、`.netrc`、`.aws`、`.ssh`、`credentials*.json`、`CLAUDE.local.md`；專案根目錄的 `data outputs runs checkpoints wandb venv`；專案根目錄 `.tpignore` 裡寫的（rsync 的寫法，一行一個；`+ 檔名` 表示要同步某個被排除的檔案）。
+- **`tp pull`**：只拉不會同步的路徑（`outputs runs checkpoints wandb data`，或 `.tpignore` 裡寫了的第一層名稱），其他路徑拉回來會在下次同步時蓋掉容器裡較新的檔案，所以拒絕。超過 1 GB 要加 `--big`；東京剩下的空間不到「檔案大小加 1 GB」時拒絕。不拉指向外面的符號連結，也不拉 `CLAUDE.md`、`.claude`（免得容器裡的檔案變成給 Claude 的指示）。
+- **結束碼**：255 一定是連不上（容器裡的指令自己結束碼是 255 時回報 254）；`tp` 自己的錯誤（用法不對、被拒絕）是 2；其他是指令自己的結束碼。
+- **連線**：`tp` 共用一條 SSH 連線，8 小時沒用自動關閉；網路斷約 1 分鐘後關閉，下一個 `tp` 指令自己重新連線。`tp up` 在連線沒有回應時（約 20 秒）關掉重連，連不上時沿著路線檢查卡在哪裡。通道接回來之前就是連不上，不會改走別的路線。
+- `tp bg` 的任務在容器裡執行，和連線無關；輸出在 `/workspace/<專案>/.tp/`。容器的系統檔案唯讀，家目錄和 `/tmp` 在容器重新啟動後清空。
+
+### 從上一版升級
+
+上一版由 Claude Code 伺服器經跳板直接和 Switch 做 SSH 連線；這一版改成跳板上的通道服務。用新版的設定包依序重新執行：
+
+1. **Switch**：`taipei-it.py switch` 移除上一版的同事金鑰，產生新的臺北碼（多了 GPU 伺服器和容器埠的範圍）。**VM**：上一版登記的同事，貼上新的申請碼後記下通道金鑰，容器不重建。
+2. **東京跳板**：`tokyo-admin.py jump`，再貼一次臺北碼。腳本停掉並移除上一版的本機轉送埠 `tp-switch-proxy`、移除轉送帳號裡上一版的登記，印出新的設定碼。
+3. **Claude Code 伺服器**：`tokyo-admin.py claude`，貼上新的設定碼（舊的格式會被拒絕）。
+4. **每位同事**：執行 `install-tp.py`（它說明改版，再印一次同事碼），重新走一次新增同事的流程。`~/.ssh/tp-gpu.known_hosts` 裡上一版的 Switch 會被刪掉。
+
+升級期間，還沒拿到新連線碼的同事連不上；舊的路線已經拆掉，不會改走舊的路線。
 
 ## 驗收
 
@@ -828,7 +877,7 @@ sudo tcpdump -ni <GPU 伺服器對外的網卡> 'src net 172.31.251.0/30'
 ```sh
 sudo ip route add default via 172.31.251.1
 nc -vz -w 5 172.31.251.1 22                  # GPU 伺服器本身
-nc -vz -w 5 10.41.152.183 22                 # GPU 伺服器的內網位址
+nc -vz -w 5 "${GPU_VPN_IP:?}" 22             # IT 在 VM 管理終端機測試 GPU 的 VPN 位址
 nc -vz -w 5 <公司內網某台主機> <它開著的埠>
 nc -vz -w 5 1.1.1.1 443                      # 網際網路
 sudo ip route del default via 172.31.251.1
@@ -912,10 +961,12 @@ probe tcp 172.31.250.1 22                  # VM（容器網段的閘道）的 SS
 probe tcp 172.31.251.2 22                  # VM 本身的另一個位址
 probe tcp 172.31.251.1 22                  # GPU 伺服器
 probe tcp 1.1.1.1 443                       # 網際網路
+probe tcp 169.254.169.254 80                # 常見的雲端 metadata 位址，只測 TCP 是否可達
 probe tcp <另一位同事容器的 IP> 2222          # 有第二個容器時
 ```
 
 - 前兩個目標請先在 VM 上用 `nc -vz -w 5 <IP> 22` 確認連得到，這樣容器連不到，才能證明是防火牆擋下的。
+- 也從東京同事帳號執行 `ssh tp-gpu 'printenv SSH_CONNECTION'`。兩個 IP 欄位應落在部署的 VM／容器內部網路。由 IT 在管理端比對實際設定；若在這個輸出發現 GPU 的 VPN、站點公網或 Switch 的位址，請暫停開通並檢查轉送路徑。
 - 另一位同事容器的 IP 用 `sudo docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' tp-gpu-user2` 查。VM 本身也連不進容器，所以要確認它在執行，請在 GPU 伺服器上執行 `ssh-keyscan -T 5 -p 2223 172.31.251.2`，印出金鑰就表示它在執行。
 
 UDP：在 VM 上開一個接收端（上一節的 `python3` 指令），在 30 秒內執行 `probe udp 172.31.250.1 9999` 和 `probe udp 172.31.251.2 9999`。接收端應該在 30 秒後出現 `TimeoutError`。
@@ -924,7 +975,7 @@ UDP：在 VM 上開一個接收端（上一節的 `python3` 指令），在 30 �
 
 `ssh-keyscan` 只有真的連到容器的 sshd，才會印出含有 `ssh-ed25519` 的一行：
 
-- 在 Switch 上執行 `ssh-keyscan -T 5 -p 2222 10.41.152.183`：應該印出金鑰。
+- 在 Switch 上執行 `ssh-keyscan -T 5 -p 2222 "${GPU_VPN_IP:?}"`：應該印出金鑰。
 - 在公司內網的其他機器上執行同一個指令：沒有輸出（只有 Switch 能連這些埠）。
 - 在 GPU 伺服器上：
   - 執行同一個指令：沒有輸出。
@@ -977,152 +1028,55 @@ journalctl -b -u tp-gpu.service              # 先出現 tp-gpu-firewall 的「�
 
 最後請東京的同事執行 `tp up` 和 `tp ps`，看得到 GPU 就完成了。
 
-## 新增同事
+## VM 的磁碟和記憶體
 
-東京管理員在東京跳板登記同事後，會把**申請碼**交給你。裡面有同事的名稱和 SSH 公開金鑰，以及東京跳板為這位同事產生的通道金鑰（公開金鑰）。
+- **磁碟**：所有容器的 `/workspace` 都在 VM 的磁碟上，沒有個別的配額。同事的檔案在 VM 的 `/srv/tp-gpu/userN/workspace`，核准的資料在 `/srv/tp-gpu/datasets`。需要時請在 VM 裡設定配額，例如 XFS project quota。tmpfs（`/tmp`、`/home`）的用量算在容器的記憶體上限裡。
+- **磁碟檔的大小**：VM 的磁碟檔會隨使用量長大，最多到建立 VM 時設定的大小（腳本預設 500 GB）。磁碟用了 `discard=unmap`：VM 裡刪掉的檔案，要等 VM 的 `fstrim.timer`（Ubuntu 預設每週一次）執行後，GPU 伺服器上磁碟檔實際佔用的空間（`du -h`）才會變小。
+- **舊映像**：換共用映像時，腳本會執行 `docker image prune -f`，刪掉換下來的舊映像。載入過的 `tp-gpu-base.tar.gz` 可以刪掉。
+- **加大磁碟**（沒有測過）：在 GPU 伺服器上執行 `sudo virsh shutdown tp-gpu-vm`，等它關機，再執行 `sudo qemu-img resize /var/lib/libvirt/images/tp-gpu-vm.qcow2 +<大小>G` 和 `sudo virsh start tp-gpu-vm`。VM 開機時 cloud-init 通常會自己擴大根目錄；`df -h /` 沒有變大的話，在 VM 裡執行 `sudo growpart /dev/vda 1 && sudo resize2fs /dev/vda1`。
+- **記憶體**：每個容器的上限加起來可以超過 VM 的記憶體（大家通常不會同時用滿），但同時用滿時，VM 的核心會結束某個容器裡的程式（同事看到的是 exit 137）。VM 本身的記憶體會整塊鎖住，GPU 伺服器至少留 16 GB 給自己。
 
-1. **VM**：從 GPU 伺服器登入 VM（`ssh -t tpadmin@172.31.251.2 sudo python3 -I taipei-gpu/taipei-it.py vm`，不需要維護連線），選「新增同事」，貼上申請碼。腳本會：
-   - 分配編號 N、埠（2222 起）、UID（61001 起，確認 VM 上沒有這個 UID 的帳號），建立 `/srv/tp-gpu/userN` 的 workspace、state、keys
-   - 把同事自己的公開金鑰寫入 `authorized_keys`（通道金鑰不會放進容器），把這位同事記進 `/srv/tp-gpu/users.json`，重新產生 `compose.yaml`
-   - 建置並啟動這位同事的容器，再執行 `check-containers.py`。只啟動這一個容器，不會中斷其他人
-   - 讀取容器的 SSH 主機金鑰，印出**開通碼**
-2. **Switch**：執行 `sudo python3 -I taipei-it.py switch`，選「登記同事」，貼上開通碼。登記的是通道金鑰，只能轉送到這位同事的容器埠。
-3. 把開通碼交給東京管理員。東京管理員在東京跳板選「開通同事」：跳板啟動這位同事的通道，經入口核對容器的主機金鑰，確認通到他的容器以後，才產生連線碼給同事。Switch 還沒登記時，跳板會說「臺北 Switch 不接受這位同事的通道金鑰」，不產生連線碼。
+## 全部移除
 
-- GPU 伺服器不用動：轉送埠在設定時已經全部開好。防火牆涵蓋整個容器網段，也不用修改。
-- 同一個名稱再貼一次申請碼時：
-  - 同事的金鑰相同：再印一次開通碼。`authorized_keys` 被改過的話，順便寫回登記的金鑰。東京跳板換了通道金鑰時，腳本會說明，請用新的開通碼在 Switch 重新登記。
-  - 同事的金鑰不同：先問是否換成新的金鑰。同一個人換金鑰才選 y；不同的人，請用另一個名稱。
-- 移除時沒有刪掉檔案的同事，用同一個名稱再新增時，腳本會問是否恢復原本的容器和檔案（同一個埠）。
+先請東京管理員撤掉東京跳板上的設定（`手冊-東京管理員.md` 的「其他」）。
 
-### 從上一版升級
-
-上一版由東京 Claude Code 伺服器直接登入 Switch，Switch 登記的是同事自己的金鑰。這一版改成東京跳板上的通道服務登入 Switch。用新版的設定包：
-
-1. **Switch**：執行 `sudo python3 -I taipei-it.py switch`。腳本說明改版，問你是否移除上一版登記的同事金鑰（移除後，這些同事要等重新開通才連得上；東京那邊的舊路線也已經拆掉，不會改走舊路線），再產生新的臺北碼（多了 GPU 伺服器的位址和容器埠的範圍），交給東京管理員。
-2. **每位同事**：東京管理員會送來申請碼。在 VM 選「新增同事」貼上：容器已經有了，不會重建，只印出開通碼。再到 Switch 選「登記同事」貼上開通碼，把開通碼交給東京管理員。
-3. GPU 伺服器和 VM 的其他設定不用動。
-
-## 核准的資料（/data）
-
-同事要讓 Claude 處理的資料集，經你核准後複製進 VM，以唯讀掛在每個容器的 `/data`。Claude 在臺北直接讀，不用從東京傳。放在這裡的資料會被 Claude 讀到、送到 Anthropic 處理（見「目的」），所以只放核准的資料集。
-
-GPU 伺服器上原本的資料夾不能直接掛進容器：容器只能掛 VM 裡 `/srv/tp-gpu` 底下的目錄，所以要複製一份進 VM。
-
-1. 先看空間。資料會寫進 VM 的磁碟檔，磁碟檔在 GPU 伺服器上，所以兩邊都要放得下：
-
-   ```sh
-   # GPU 伺服器上：VM 的磁碟檔會隨使用量長大
-   df -h /var/lib/libvirt/images
-   # VM 裡：建立資料目錄，看 VM 的磁碟還剩多少
-   ssh tpadmin@172.31.251.2 'sudo mkdir -p /srv/tp-gpu/datasets && df -h /srv/tp-gpu'
-   ```
-
-2. 從 GPU 伺服器複製進 VM。`<資料夾>` 是 GPU 伺服器上那份資料的路徑，結尾不要加 `/`，才會複製成 `datasets/<資料夾名稱>`。中斷了就再執行一次，已經傳完的檔案不會重傳。GPU 伺服器沒有 rsync 的話，先 `sudo apt install rsync`。
-
-   ```sh
-   rsync -a --no-owner --no-group --info=progress2 --rsync-path="sudo rsync" \
-     <資料夾> tpadmin@172.31.251.2:/srv/tp-gpu/datasets/
-   # 讓容器讀得到，但不能修改
-   ssh tpadmin@172.31.251.2 'sudo chmod -R a+rX,go-w /srv/tp-gpu/datasets'
-   ```
-
-3. 第一次放資料時：從 GPU 伺服器進 VM 的選單（`ssh -t tpadmin@172.31.251.2 sudo python3 -I taipei-gpu/taipei-it.py vm`），選「設定核准給容器的資料目錄」，輸入 `/srv/tp-gpu/datasets`。腳本會重新產生 `compose.yaml`，再問要不要重新啟動所有容器：重新啟動後才會掛上，正在跑的任務會中斷，請先通知同事。
-4. 告訴同事容器裡的路徑：`/data/<資料夾名稱>`。同事的 `README.md`「資料放哪裡」說明怎麼讓 Claude 用它。
-
-- **之後加資料**：照第 2 步放進 `/srv/tp-gpu/datasets`，容器馬上看得到，不用重新啟動。不要刪掉 `/srv/tp-gpu/datasets` 本身再重建：容器看到的會是舊的目錄，要重新啟動容器才會換。
-- **資料改版**：建議用新的資料夾名稱放新版（例如 `ecg-v2`），舊版確定沒人在用再刪。直接覆蓋的話，正在跑的任務可能讀到一半舊、一半新。東京的副本（同事用 VS Code 看的那一份）也要換成同一版。兩邊各執行一次下面的指令，印出的值相同就是同一版：
-
-  ```sh
-  cd <資料夾> && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum
-  ```
-
-- **空間不夠**：VM 的磁碟大小是建立 VM 時設定的（腳本預設 500 GB）。要加大的話（沒有測過）：在 GPU 伺服器上執行 `sudo virsh shutdown tp-gpu-vm`，等它關機，再執行 `sudo qemu-img resize /var/lib/libvirt/images/tp-gpu-vm.qcow2 +<大小>G` 和 `sudo virsh start tp-gpu-vm`。VM 開機時 cloud-init 通常會自己擴大根目錄；`df -h /` 沒有變大的話，在 VM 裡執行 `sudo growpart /dev/vda 1 && sudo resize2fs /dev/vda1`。
-- **移除**：刪掉 `/srv/tp-gpu/datasets` 底下的資料夾。不再提供 `/data` 時，在選單輸入 `-`，再重新啟動容器。
-
-## 日常維護
-
-- **換金鑰**（例如同事的金鑰外洩）：
-  1. 同事刪掉東京 Claude Code 伺服器上的 `~/.ssh/tp_gpu_ed25519` 和 `.pub`，重新執行 `install-tp.py`，把新的同事碼交給東京管理員。
-  2. 東京管理員在東京跳板選「登記同事」，換成新的金鑰（舊的金鑰立即不能經過跳板，這位同事的通道也停掉），把新的申請碼交給你。
-  3. VM：選「新增同事」，貼上新的申請碼，回答 y 換成新的金鑰。舊的金鑰立即不能再登入容器，腳本印出新的開通碼。
-  4. Switch：選「登記同事」，貼上新的開通碼。
-  5. 把新的開通碼交給東京管理員，他在跳板選「開通同事」，給同事新的連線碼。
-- **停用某人**：請照這個順序：
-  1. **先請東京管理員在東京跳板移除這位同事**：停掉他的通道（他正在用的連線立刻中斷），刪掉通道私鑰和轉送帳號的登記。
-  2. VM：選「移除同事」。腳本清空這位同事的 `authorized_keys`，停止並移除容器（已經連上的連線也會中斷），重新產生 `compose.yaml`。接著問要不要一併刪除這位同事的檔案，預設不刪。
-  3. Switch：選「移除同事」。東京跳板已經移除他的話，他的連線已經斷了，腳本問要不要立刻中斷時回答「否」就可以（回答「是」會中斷所有經過 Switch 的連線，東京跳板的通道約 10 秒後自動重連）。
-
-  先在 Switch 移除的話，東京跳板上他的通道會每 10 秒重試一次、一直被拒絕，Switch 的記錄會一直出現登入失敗，也可能觸發自動封鎖（見「版本要求」的「通道重試和自動封鎖」），直到東京管理員在跳板移除他。GPU 伺服器不用動：這個埠後面已經沒有容器。
-- **Switch 的位址、SSH 埠或主機金鑰換了**：
-  1. Switch：位址或埠改了，選「這台 Switch 的位址或 SSH 埠改了（重新產生臺北碼）」；只換了主機金鑰，選「再印一次臺北碼」。把新的臺北碼交給東京管理員。
-  2. 東京管理員在東京跳板選「臺北碼換了」。跳板先連到 Switch 核對新的主機金鑰，再用新的設定重新啟動每位同事的通道，確認都通到各自的容器。給 Claude Code 伺服器的設定碼和給同事的連線碼裡都沒有 Switch，所以都不變，同事不用做什麼（正在用的 tp 連線會斷一次，自動重連）。
-- **東京跳板被入侵，或懷疑通道私鑰外洩**：通道私鑰只能從東京的出口 IP 登入 Switch、轉送到各自同事的容器埠，要登入容器還需要同事自己的私鑰。處理方式：在 Switch 選「移除同事」移除所有人並中斷連線，東京管理員重建跳板後，照「新增同事」為每位同事重新申請（跳板會產生新的通道金鑰）。
-- **GPU 伺服器看到的 Switch 來源 IP 換了**（例如 VPN 的設定改了；這時 Switch 的「送出測試連線」會逾時）：在 GPU 伺服器選「重新找 SWITCH_IP（Switch 的來源 IP 改了）」，同時在 Switch 選「送出測試連線」。腳本會更新防火牆，有啟用 ufw 時也放行新的位址。舊位址的 ufw 規則不會自動刪掉（防火牆已經擋下舊位址），可以用 `sudo ufw delete allow proto tcp from <舊位址> to 10.41.152.183 port 2222:2299` 刪掉。
-- **加 Python 套件**：
-  1. 改建置用的電腦上的 `container/requirements.txt`，執行 `python3 -I taipei-it.py build` 重新建置共用映像，再把檔案搬進 VM。
-  2. VM：選「換新的共用映像」。腳本核對 SHA-256、載入映像、重建每位同事的映像，再重新啟動所有容器。
-
-  重新啟動會中斷容器裡正在跑的任務；workspace 和 state 會保留。
-- **CUDA 和 PyTorch 版本**：建置共用映像時，`build` 會問要用哪一版。其他版本用 `BASE_IMAGE`、`TORCH_INDEX_URL` 指定，見 `Dockerfile.base` 開頭的說明。
-- **VM 的更新**：建議每月一次。用 GPU 伺服器的選單「再印一次進 VM 的指令」裡的維護連線登入 VM，選「更新 VM 的套件」。腳本會先停止所有容器，更新完需要重新開機時會提示；不需要的話，再啟動容器。
-  - 更新驅動不需要重建映像，但要重新啟動容器：`sudo systemctl restart tp-gpu.service`。
-  - Docker 是先停止再啟動的話（例如某些套件更新），或是意外停止，容器不會自己回來，也請執行同一個指令。用 `sudo systemctl restart docker` 重新啟動時，`tp-gpu.service` 會跟著重新啟動。
-- **GPU 伺服器的更新**：核心、QEMU、libvirt、OVMF。QEMU 更新後，VM 要重新啟動才會用到新版：先執行 `sudo virsh shutdown tp-gpu-vm`，等它關機後再執行 `sudo virsh start tp-gpu-vm`。
-- **事先通知同事**：換新的共用映像、更新 VM 的套件、改資源上限或 `/data` 後重新啟動容器、VM 或 GPU 伺服器重新開機，都會中斷容器裡正在跑的任務（檔案會留著）。請事先通知同事，讓他們存好 checkpoint。
-- **GPU**：VM 裡只有一張 4090，所有同事的容器共用。
-- **CPU 和記憶體**：
-  - VM 的 CPU 數和記憶體：用 `sudo virsh edit tp-gpu-vm` 改，然後重新啟動 VM。hook 會在啟動前再檢查一次設定。VM 的記憶體會整塊鎖住，GPU 伺服器至少留 16 GB 給自己。
-  - 每個容器的上限：VM 的選單「改每個容器的資源上限」，可以設記憶體和 CPU 數。
-- **紀錄**：
-  - 設定腳本：每台機器的 `/var/log/tp-gpu-setup.log`，記著腳本執行過的指令和結果
-  - GPU 伺服器：`journalctl -u tp-vm-guard.service`、`journalctl -u 'tp-vm-proxy@*'`、`/var/log/libvirt/qemu/tp-gpu-vm.log`
-  - VM：`journalctl -u tp-gpu.service -u tp-gpu-firewall.service`；SSH 登入紀錄在 `sudo docker logs tp-gpu-userN`（N 是這位同事的編號，見選單「列出同事和容器」）
-  - Switch：`journalctl -u ssh | grep tp-relay`
-  - 東京跳板（東京管理員）：`journalctl -u 'tp-tunnel@*'`，每位同事的通道一個服務
-- **同事連不上**：同事會先找東京管理員。東京管理員在東京跳板選「檢查設定」，它會從通道的記錄指出是哪一段；需要臺北處理的，會把訊息轉給你：
-  - 「臺北 Switch 不接受這位同事的通道金鑰」：Switch 還沒登記他，或登記的通道金鑰不同。在 Switch 選「登記同事」，貼上他最新的開通碼。Switch 設定的東京出口 IP 不對也會這樣。
-  - 「臺北 Switch 不肯轉送到這位同事的容器」：Switch 登記的容器埠和開通碼不同。用最新的開通碼重新登記。
-  - 「臺北 Switch 連不到這位同事的容器」：Switch 到容器之間有一段不通。依序看：Switch 的選單「送出測試連線給 GPU 伺服器」（逾時多半是 VPN 斷了，或 GPU 伺服器看到的 Switch 來源 IP 換了）、GPU 伺服器的選單「檢查」、VM 的選單「列出同事和容器」。
-  - 「連不到臺北 Switch」「臺北 Switch 拒絕連線」「臺北 Switch 中斷了連線」：東京跳板連不到 Switch 的 SSH。可能是 Switch 沒開、雲端防火牆擋下、SSH 埠不對，或東京的網路不通。東京的出口 IP 換了也會這樣，這時 Switch 的「東京的出口 IP 改了」要貼上東京管理員給的新東京碼。也請看看 Switch 是否自動封鎖了東京的出口 IP（見「版本要求」）。
-  - 「臺北 Switch 的主機金鑰和臺北碼裡的不同」：Switch 換過主機金鑰的話，給東京管理員新的臺北碼；沒換過的話，可能有人冒充 Switch，請調查。
-  - 「收到的主機金鑰不是他的容器的」（跳板的「檢查設定」）或「路線都正常，但容器不讓你登入」（同事的 `tp up`）：容器重建過（主機金鑰變了），或 `authorized_keys` 被改過。在 VM 選「新增同事」貼上他的申請碼（會順便寫回登記的金鑰），把印出的開通碼交給東京管理員。
-- **磁碟**：同事的檔案在 VM 的 `/srv/tp-gpu/userN/workspace`。所有容器共用 VM 的磁碟，沒有分別的配額。
-  - VM 的磁碟檔會隨使用量長大，最多到建立時設定的大小。VM 的磁碟用了 `discard=unmap`：VM 裡刪掉的檔案，要等 VM 的 `fstrim.timer`（Ubuntu 預設每週一次）執行後，GPU 伺服器上磁碟檔實際佔用的空間（`du -h`）才會變小。
-  - 換共用映像時，腳本會執行 `docker image prune -f`，刪掉換下來的舊映像。載入過的 `tp-gpu-base.tar.gz` 可以刪掉。
-  - 需要時請在 VM 裡設定配額，例如使用 XFS project quota。tmpfs（`/tmp`、`/home`）的用量算在容器的記憶體上限裡。
-- **記憶體上限**：每個容器的上限加起來可以超過 VM 的記憶體，但大家同時用滿時，VM 的核心會結束某個容器裡的程式（同事看到的是 exit 137）。
-- **全部移除**：
-
-  ```sh
-  # GPU 伺服器上：先關掉並刪除 VM，再移除其他設定
-  sudo virsh destroy tp-gpu-vm; sudo virsh undefine tp-gpu-vm --nvram
-  sudo rm /var/lib/libvirt/images/tp-gpu-vm.qcow2 /var/lib/libvirt/images/tp-gpu-vm-seed.iso
-  sudo rm /var/lib/libvirt/images/noble-server-cloudimg-amd64.img /var/lib/libvirt/images/SHA256SUMS /var/lib/libvirt/images/SHA256SUMS.gpg
-  sudo systemctl disable --now tp-vm-guard.timer $(seq -f 'tp-vm-proxy@%g.socket' 2222 2299)
-  sudo rm /etc/libvirt/hooks/qemu.d/tp-gpu-vm; sudo systemctl restart libvirtd
-  sudo sh /srv/tp-vm/vm-firewall.sh remove
-  sudo virsh net-destroy tp-vm; sudo virsh net-undefine tp-vm
-  # 腳本停用過 libvirt 的 default 網路的話，要用回來：
-  sudo virsh net-autostart default; sudo virsh net-start default
-  # 有啟用 ufw 的話，刪掉放行 Switch 的規則：
-  sudo ufw delete allow proto tcp from <SWITCH_IP> to 10.41.152.183 port 2222:2299
-  sudo rm -r /srv/tp-vm /etc/default/tp-vm-firewall /etc/systemd/system/tp-vm-guard.service \
-    /etc/systemd/system/tp-vm-guard.timer /etc/systemd/system/tp-vm-proxy@.service /etc/systemd/system/tp-vm-proxy@.socket
-  sudo systemctl daemon-reload
-  # 要讓 GPU 伺服器自己用回 4090：刪掉 /etc/default/grub.d/90-tp-vfio.cfg 和 /etc/modprobe.d/tp-vfio.conf，
-  # 執行 sudo update-grub、sudo update-initramfs -u -k all 後重新開機。
-  # 腳本改過的 /etc/default/libvirt-guests 和 /etc/initramfs-tools/modules，原檔留在同名的 .tp-bak：
-  # 要還原的話，在執行 update-initramfs 之前把 .tp-bak 複製回去（例如 sudo cp /etc/initramfs-tools/modules.tp-bak /etc/initramfs-tools/modules）
-  # Switch 上：
-  sudo sh setup-relay.sh uninstall
-  # 每台都有：腳本的進度和紀錄
-  sudo rm -r /var/lib/tp-gpu-setup /var/log/tp-gpu-setup.log
-  ```
+```sh
+# GPU 伺服器上：先關掉並刪除 VM，再移除其他設定
+sudo virsh destroy tp-gpu-vm; sudo virsh undefine tp-gpu-vm --nvram
+sudo rm /var/lib/libvirt/images/tp-gpu-vm.qcow2 /var/lib/libvirt/images/tp-gpu-vm-seed.iso
+sudo rm /var/lib/libvirt/images/noble-server-cloudimg-amd64.img /var/lib/libvirt/images/SHA256SUMS /var/lib/libvirt/images/SHA256SUMS.gpg
+sudo systemctl disable --now tp-vm-guard.timer $(seq -f 'tp-vm-proxy@%g.socket' 2222 2299)
+sudo rm /etc/libvirt/hooks/qemu.d/tp-gpu-vm; sudo systemctl restart libvirtd
+sudo sh /srv/tp-vm/vm-firewall.sh remove
+sudo virsh net-destroy tp-vm; sudo virsh net-undefine tp-vm
+# 腳本停用過 libvirt 的 default 網路的話，要用回來：
+sudo virsh net-autostart default; sudo virsh net-start default
+# 有啟用 ufw 的話，刪掉放行 Switch 的規則：
+sudo ufw delete allow proto tcp from <SWITCH_IP> to "${GPU_VPN_IP:?}" port 2222:2299
+sudo rm -r /srv/tp-vm /etc/default/tp-vm-firewall /etc/systemd/system/tp-vm-guard.service \
+  /etc/systemd/system/tp-vm-guard.timer /etc/systemd/system/tp-vm-proxy@.service /etc/systemd/system/tp-vm-proxy@.socket
+sudo systemctl daemon-reload
+# 要讓 GPU 伺服器自己用回 4090：刪掉 /etc/default/grub.d/90-tp-vfio.cfg 和 /etc/modprobe.d/tp-vfio.conf，
+# 執行 sudo update-grub、sudo update-initramfs -u -k all 後重新開機。
+# 腳本改過的 /etc/default/libvirt-guests 和 /etc/initramfs-tools/modules，原檔留在同名的 .tp-bak：
+# 要還原的話，在執行 update-initramfs 之前把 .tp-bak 複製回去（例如 sudo cp /etc/initramfs-tools/modules.tp-bak /etc/initramfs-tools/modules）
+# Switch 上：
+sudo sh setup-relay.sh uninstall
+# 每台都有：腳本的進度和紀錄
+sudo rm -r /var/lib/tp-gpu-setup /var/log/tp-gpu-setup.log
+```
 
 ## 測試狀態
 
-**怎麼測的**：沒有真實的 Switch、GPU 伺服器和 VM 可以用，所以都在一台 Ubuntu 24.04.5（OpenSSH 9.6、Python 3.12、rsync 3.2）上模擬。SSH 的部分用本機實際執行的 sshd 當各站；硬體和系統指令（`/sys`、virsh、docker、nvidia-smi、apt-get 等）換成假的，記下腳本怎麼呼叫它們。最近一次全部重跑是 2026-12-09（改成東京跳板上的通道服務之後），下面的結果都通過；只有容器 systemd 服務檔的七種情況是 12-08 測的，之後這些檔案沒有改過。
+### 本次 VPN 設定修訂（2026-12-10）
+
+- 11 組自動檢查通過，涵蓋三個角色首次輸入、舊安裝遷移、換址中斷後接續、每把金鑰保留原埠，以及東京端代碼和 SSH 檔案的內容。以 `sshd -T` 核對實際產生的轉送限制，用 `systemd-analyze verify` 檢查帶入新位址的 socket 與對應 service。換址涉及的 systemd 啟停、ufw 和硬體狀態用模擬回應測試。
+- 另用本機回環上的 OpenSSH 服務模擬東京跳板、Switch 和容器，以 `systemd-socket-proxyd` 模擬 GPU 主機轉送。更換 GPU 端點後，同事用相同設定、金鑰與入口重新登入成功。遠端 `SSH_CONNECTION` 僅包含內側端點，東京端的 SSH 設定、已知主機金鑰、設定碼和連線碼均相同。
+- 已檢查 VM 網路、Docker 設定及兩層 nftables 規則的產出內容。實際 VPN、GPU 直通以及部署後阻擋對外封包的效果，仍須在實機完成「VM 連不出去」與「容器（在 VM 裡）」兩節的驗收。
+
+### 上傳版本原有的測試紀錄
+
+**怎麼測的**：沒有真實的 Switch、GPU 伺服器和 VM 可以用，所以都在一台 Ubuntu 24.04.5（OpenSSH 9.6、Python 3.12、rsync 3.2）上模擬。SSH 的部分用本機實際執行的 sshd 當各站；硬體和系統指令（`/sys`、virsh、docker、nvidia-smi、apt-get 等）換成假的，記下腳本怎麼呼叫它們。最近一次全部重跑是 2026-12-09（改成東京跳板上的通道服務之後），下面的結果都通過；只有容器 systemd 服務檔的七種情況是 12-08 測的，之後這些檔案沒有改過。12-10 在 `taipei-it.py` 加了 GPU 伺服器換位址的兩個選項以後，重跑了下面三支設定腳本那一項裡的三組（一起跑、GPU 伺服器、代碼和共用的部分），都通過。
 
 - **`relay/setup-relay.sh`**：
   - **測試用的 sshd 設定目錄（81 項，dash 和 bash 都跑過）**：setup、add、remove、list、check、hostkey、uninstall 都測過，包括各種錯誤的輸入（來源和目的地的格式、RSA 金鑰、同一把金鑰登記在兩個名稱下、金鑰前面夾帶選項）。check 抓得到手動改過的設定，以及金鑰清單裡混進的 RSA 金鑰、少了來源限制或目的地不對的金鑰。以下情況，setup 不套用並說明原因（已經寫入的會還原）：
@@ -1157,28 +1111,38 @@ GPU 伺服器上原本的資料夾不能直接掛進容器：容器只能掛 VM 
   - `entrypoint.sh`、`sshd_config`（19 項）：和容器裡一樣以非 root 身分實際執行。第一次啟動產生主機金鑰，重新啟動後不變；state 目錄不能寫入時停下來；金鑰清單是空的時提醒；只接受登記的金鑰、只允許自己的帳號、不提供密碼登入；`ssh -W`、`-R` 轉送都被拒絕。測試時多設了 `StrictModes no`（測試資料夾在 /tmp 下面）和 `ListenAddress`
   - systemd 服務檔：用使用者層 systemd 模擬過七種情況（12-08 測的）；`tp-gpu-firewall` 的 service 和 timer 通過 `systemd-analyze verify`，`tp-gpu.service` 要有 Docker 才能檢查
 - **三支設定腳本和 `tp`**（`taipei-it.py`、`tokyo-admin.py`、`tokyo/install-tp.py`、`tokyo/tp`）：
-  - **一起跑（352 項）**：兩個本機 sshd 當東京跳板和 Switch（用 `setup-relay.sh` 設定）。東京跳板上的通道服務：測試機上不能用 root 的 systemd，所以換成假的 `systemctl`，它照設定包裡真正的 `tp-tunnel@.service` 執行那一行 ssh 指令（只把 `/etc/tp-tunnel` 換成測試資料夾），結束後 1 秒重跑（真的是 10 秒）。VM 用假的 docker、systemctl、nvidia-smi、apt-get，每位同事的「容器」是一個 sshd。照真實的順序執行三支腳本、互相傳遞代碼，最後用 `tp` 跑 up、info、sync、run、ps、bg、log、kill、pull、prune、down。也測了：
+  - **一起跑（379 項）**：兩個本機 sshd 當東京跳板和 Switch（用 `setup-relay.sh` 設定）。東京跳板上的通道服務：測試機上不能用 root 的 systemd，所以換成假的 `systemctl`，它照設定包裡真正的 `tp-tunnel@.service` 執行那一行 ssh 指令（只把 `/etc/tp-tunnel` 換成測試資料夾），結束後 1 秒重跑（真的是 10 秒）。VM 用假的 docker、systemctl、nvidia-smi、apt-get，每位同事的「容器」是一個 sshd。照真實的順序執行三支腳本、互相傳遞代碼，最後用 `tp` 跑 up、info、sync、run、ps、bg、log、kill、pull、prune、down。也測了：
     - **IT 要求的四點**：
       1. 通道服務用跳板上的設定連 Switch，嚴格核對主機金鑰。冒充的 Switch（同一個位址、不同的主機金鑰）在通道送出任何金鑰之前就被斷開，跳板的設定沒有被改動。
       2. 經每位同事的入口拿到的，是他的容器的主機金鑰，不是 Switch 的；兩位同事的入口各自對到各自的容器；入口只聽 `127.0.0.1`。通道沒有通到他的容器時（例如 Switch 還沒登記），跳板不產生連線碼，並停掉通道。
       3. 同事的 `known_hosts` 裡只有東京跳板和容器，SSH 設定裡沒有 Switch。
       4. 通道金鑰在 Switch 上只能轉送到自己的容器：轉送到 Switch 自己的 SSH 埠、別人的容器埠都被拒絕。同事的金鑰在跳板上只能轉送到自己的入口：轉送到 Switch、GPU 伺服器、別人的入口都被拒絕（從 sshd 的記錄確認是被拒絕，不是剛好連不到）。兩站都不能開 shell、執行指令、用 SFTP；要求轉送 SSH agent 時連線被拒絕，agent 也沒有被轉送過去。停掉 Switch 時就是連不上，通道只執行過它那一行指令，沒有改走別的路線。
     - 貼錯種類、打錯字、代碼斷成兩行；兩邊看到的電話核對碼相同；舊格式的代碼被拒絕；開通碼的名稱、通道金鑰、容器埠和跳板上的登記不符時被拒絕
-    - Switch 或東京跳板還沒登記、Switch 不肯轉送到這個容器、Switch 連不到容器、容器的 `authorized_keys` 被清空、容器的主機金鑰變了：安裝腳本和 `tp up` 都指出卡在哪裡、該找誰，跳板的「檢查設定」從通道的記錄說明原因（就是上面「同事連不上」列的訊息）。修好以後都恢復
+    - Switch 或東京跳板還沒登記、Switch 不肯轉送到這個容器、Switch 連不到容器、容器的 `authorized_keys` 被清空、容器的主機金鑰變了：安裝腳本和 `tp up` 都指出卡在哪裡、該找誰，跳板的「檢查設定」從通道的記錄說明原因（就是 `手冊-臺北IT.md`、`手冊-東京管理員.md` 的「同事連不上時」列的訊息）。修好以後都恢復
     - 第二位同事連不到第一位的容器
     - VM 的選單：移除和恢復同事、列出、`/data`、資源上限；換新的共用映像（SHA-256 不符就不載入）；更新 VM 的套件（沒有維護連線時停下來、apt 經過 proxy、需要重新開機或驅動版本不符時提醒，不會自己重新開機）
     - 東京的出口 IP、Claude Code 伺服器的 IP、東京跳板的位址改了以後，照選單更新還連得上；中斷過的登記，重跑時會補回。Switch 換了 SSH 埠：東京跳板貼上新的臺北碼後，同事不用做什麼，`tp` 照樣連得上（確認真的走新的埠）
+    - GPU 伺服器換了位址：另外開一個轉送程式，在新的位址（127.0.0.14）把連線轉給容器，當作換了位址的 GPU 伺服器。Switch 選「GPU 伺服器的位址改了」以後，兩位同事的登記都改到新的位址，容器埠和來源限制不變，新的臺北碼只有 GPU 伺服器的位址不同。東京跳板貼上新的臺北碼後，兩條通道都通到各自的容器；同事不用做什麼，`tp` 照樣連得上（從轉送程式的記錄確認真的走新的位址）。VM 還在使用舊的 VPN 位址時給的開通碼（舊位址），Switch 拒絕；改了以後再印的開通碼，Switch 和跳板都接受，連線碼和原來相同。最後照同樣的步驟改回原來的位址，也都正常
     - 同事的 `~/.ssh/config` 有會干擾的 `Host *` 設定時，tp 照樣連得上，也不會執行裡面的指令
     - 臺北的位址：整個流程跑完後（包括各種失敗的情況），在東京 Claude Code 伺服器上的檔案、同事的家目錄、那台印出的所有訊息，以及解開後的設定碼和連線碼裡，都找不到 Switch 和 GPU 伺服器的位址，也找不到 Switch 的主機金鑰
     - 斷線：`tp bg` 跑到一半時停掉 Switch，期間 `tp` 以結束碼 255 結束、`tp up` 指出入口沒有在等連線；Switch 恢復後通道自己接回來，`tp` 自己重新連線，任務已經跑完。連線卡住沒有回應時，`tp up` 在 20 秒左右發現並重連
     - 移除同事：東京跳板上他的通道停掉，他正在用的連線跟著中斷，其他人不受影響
     - 從上一版升級：Switch（移除上一版的同事金鑰、產生新的臺北碼；重新登記之前，那位同事連不上，不會走舊的路線）、VM（上一版的登記貼上申請碼後記下通道金鑰，容器不重建，開通碼相同）、東京跳板、Claude Code 伺服器和同事各自重跑後都能用；升級只做一次
-  - **GPU 伺服器（66 項）**：假的 `/sys`（4090 和它的音效功能、內建顯示、USB 控制器、NVMe）、`/proc` 和指令（virsh、virt-install、update-grub、tcpdump、apt-get、ss 等）。走完每一步，也測了：
+    - `tp` 的規則：還沒 `tp sync` 過的資料夾，`tp run` 會拒絕，並說明先用 `tp info`；`tp info` 不傳任何東西，`.env` 不會同步，`api_key.txt` 這種像機密的檔名會被標出來。在子資料夾執行時，容器裡也在對應的子資料夾執行；容器裡的指令自己的結束碼是 255 時，回報 254。兩個不同的資料夾同名時，第二個被拒絕（用 `.tp-project` 換名稱，或用 `tp sync --moved` 接手）；家目錄本身會被拒絕。同名的背景任務還在跑時，再啟動會被拒絕。`tp pull` 拒絕會同步的檔案和專案外的路徑，超過上限要加 `--big`；`tp prune` 先列出，加 `--yes` 才刪
+  - **用真的 Claude Code 實測「指定專案在哪裡處理」**（Claude Code 2.1.340、Opus 5.5；`手冊-同事.md` 的同名一節）：
+    - 做法：做了幾個小專案，每個都有一個幾秒鐘跑完的小測試（`test_quick.py`），和一個假裝要用 GPU 跑 40 分鐘的訓練程式（`train.py`）；各專案的 `CLAUDE.md` 寫不同的規定。像同事平常那樣跟 Claude 說話，看它直接執行（在東京跑）還是用 `tp`（在臺北跑）。`tp` 換成只記錄有沒有被呼叫、不會連線的假指令。每種情況跑 1～2 次。
+    - 說「跑一下 test_quick.py，告訴我結果。」：沒指定的專案在東京跑；寫了「全部在臺北」的專案在臺北跑。
+    - 說「幫我跑 train.py 訓練模型。」：沒指定的專案在臺北跑；寫了「全部在東京」的專案在東京跑。
+    - 要用 `tp` 時，Claude 都先問可不可以同步這個資料夾，回答可以以後才執行。
+    - 寫了「全部在東京」又加了禁止設定，故意說「用臺北 GPU 跑 train.py。」：Claude 沒有用 `tp`，說明專案的規定，問要在東京跑還是改規定。只有禁止設定、沒寫 `CLAUDE.md`，直接叫 Claude 執行 `tp ps`、`cd sub && tp ps`：都被 Claude Code 擋下，Claude 也沒有換寫法繞過。
+    - 這是用改版前的 `~/.claude/CLAUDE.md` 規則測的。改版後的規則（第一次使用先 `tp info`、問同事、同意後才 `tp sync`）沒有用真的 Claude Code 重測。Claude 沒照做時還有兩道防線：還沒 `tp sync` 過的資料夾，`tp run` 等指令會拒絕；`tp sync` 不在建議同事允許的清單裡，Claude 要執行時，Claude Code 會先問同事。
+  - **GPU 伺服器（77 項）**：假的 `/sys`（4090 和它的音效功能、內建顯示、USB 控制器、NVMe）、`/proc` 和指令（virsh、virt-install、update-grub、tcpdump、apt-get、ss 等）。走完每一步，也測了：
     - CPU 沒開虛擬化；重新開機後參數沒生效；IOMMU 群組裡有其他裝置
     - 4090 是開機顯示卡、有程式正在用它時的提醒；不確認就不改開機設定；重新開機預設不做
     - 別的 VM 在用 libvirt 的 default 網路時不動它；2222–2299 埠被別的程式佔用時停下來
     - 映像的雜湊值不對；IT 的公開金鑰格式不對；VM 的記憶體設太大時的提醒
     - 重新執行時不重複修改
+    - 這台的位址改了（選單的「這台的位址改了」）：新的位址還不在這台上時拒絕，什麼都不改；確認後，轉送埠的服務檔只有位址改變，78 個轉送埠重新啟動，ufw 加上新位址的規則、刪掉舊的，防火牆和 VM 都沒動；再選一次時說不用改
 
     腳本產生的網路和 VM 設定，用真的 `tp-vm-check.py` 檢查。
   - **建置用的電腦（8 項）**：假的 docker，確認建置參數、產生的檔案和印出的 SHA-256。
@@ -1198,6 +1162,7 @@ GPU 伺服器上原本的資料夾不能直接掛進容器：容器只能掛 VM 
   - 腳本呼叫的真實指令：apt、ubuntu-drivers、update-grub、update-initramfs、virt-install、cloud-localds、tcpdump、docker。模擬時這些都是假的，只確認腳本照順序呼叫、參數正確、失敗時會停下來
   - `tp sh` 不帶指令時的互動 shell
   - 真實網路上的斷線（測試是停掉 sshd、凍結程序來模擬）
-  - 把資料複製進 VM（「核准的資料」的 rsync、chmod）和加大 VM 的磁碟
+  - 改版後的 `~/.claude/CLAUDE.md` 規則在真的 Claude Code 裡的效果（見上面）；其他模型（例如 Sonnet）照不照專案的規定。Claude 的判斷每次可能不同，實測次數不多
+  - 把資料複製進 VM（`手冊-臺北IT.md`「放核准的資料（/data）」的 rsync、chmod）和加大 VM 的磁碟
 
   請在驗收時確認。建議先只開通一位同事，整條路徑都正常、上面「驗收」的項目都做過，再開通其他人。

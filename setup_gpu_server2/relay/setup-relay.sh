@@ -17,7 +17,7 @@
 # 用法（print 以外都要 sudo）：
 #   sudo sh setup-relay.sh setup --from <來源> <目的地>...
 #       建立或更新帳號和 sshd 設定。可以重複執行（例如改目的地），已登記的金鑰會保留。
-#       <目的地>  主機:埠，例如 203.0.113.10:22；埠可以寫範圍，例如 10.41.152.183:2222-2229。
+#       <目的地>  主機:埠，例如 203.0.113.10:22；埠可以寫範圍，例如 203.0.113.10:2222-2229。
 #                 主機要和連線端（代碼裡）寫的完全一樣，IP 就寫 IP：sshd 只做字串比對。
 #       <來源>    可以登入的來源 IP 或網段，多個用逗號分開，例如 10.20.0.15 或 198.51.100.0/28。
 #                 寫 any 表示不限制來源（不建議）。
@@ -149,7 +149,7 @@ parse_setup_args() {
       --from=*) FROM=${1#--from=}; shift ;;
       -*) usage ;;
       *)
-        list=$(expand_dest "$1") || die "目的地格式不對：$1（要寫 主機:埠 或 主機:埠-埠，例如 10.41.152.183:2222-2229；一次最多 100 個埠）"
+        list=$(expand_dest "$1") || die "目的地格式不對：$1（要寫 主機:埠 或 主機:埠-埠，例如 203.0.113.10:2222-2229；一次最多 100 個埠）"
         DESTS="$DESTS $(echo $list)"
         shift
         ;;
@@ -267,16 +267,24 @@ fail() {
   die "$*；已還原，sshd 沒有重新載入"
 }
 
-reload_sshd() {
+reload_sshd() (
   [ -z "$TEST" ] || return 0
+  live=
   for unit in ssh.service sshd.service; do
+    systemctl is-active --quiet "$unit" || continue
+    live=1
     if systemctl try-reload-or-restart "$unit" 2>/dev/null; then
       say "✓ 已重新載入 sshd"
       return 0
     fi
   done
-  warn "沒辦法重新載入 sshd，請手動執行：sudo systemctl reload ssh"
-}
+  if [ -z "$live" ] && systemctl is-active --quiet ssh.socket; then
+    say "ssh.socket 正在等連線，下次啟動 sshd 時會讀取新設定"
+    return 0
+  fi
+  warn "sshd 尚未載入新設定。請確認 SSH 服務正常後重跑此步驟"
+  return 1
+)
 
 ensure_user() {
   [ -z "$TEST" ] || return 0

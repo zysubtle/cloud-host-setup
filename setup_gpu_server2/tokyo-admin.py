@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """東京管理員的設定腳本：東京跳板、東京 Claude Code 伺服器都用這一支，它會做這台機器的步驟。
 
-用法（把整個設定包資料夾複製到這台機器上，在那個資料夾執行）：
+用法（依東京管理員手冊按角色複製檔案，保留 tokyo/ 等相對路徑）：
   sudo python3 -I tokyo-admin.py          第一次會問這台是哪一台
   sudo python3 -I tokyo-admin.py jump     東京跳板
   sudo python3 -I tokyo-admin.py claude   東京 Claude Code 伺服器
@@ -845,6 +845,8 @@ OLD_PROXY_FILES = ("/etc/systemd/system/tp-switch-proxy@.socket", "/etc/systemd/
 
 def jump_role():
     begin("tokyo-jump", "東京管理員：東京跳板")
+    if os.path.exists(state_file("tokyo-claude")) or os.path.exists(P(f"{OPT}/site.code")):
+        raise Fail("這台已有 Claude Code 端設定；請在獨立的東京跳板設定通道")
     st = load_state()
     if "relay" in st["done"] and not st.get("tunnel"):
         # 舊版由東京 Claude Code 伺服器直接和臺北 Switch 做 SSH 握手：改成這台的通道服務，重新做這兩步
@@ -1322,8 +1324,8 @@ def jp_grant(st):
         raise Fail(f"開通碼裡 {name} 的金鑰（指紋 {fingerprint(data['key'])}）和這台登記的（指紋 {fingerprint(u['key'])}）"
                    "不同：請把這台的申請碼（選「再印一次」）交給臺北 IT，重新產生開通碼")
     if data["server"] != t["server"]:
-        raise Fail(f"開通碼的 GPU 伺服器（{data['server']}）和臺北碼的（{t['server']}）不同：請臺北 IT 確認 Switch 和 VM 上的 "
-                   "taipei-it.py 開頭的 SERVER 相同")
+        raise Fail(f"開通碼的 GPU 伺服器（{data['server']}）和臺北碼的（{t['server']}）不同：請臺北 IT "
+                   "核對 Switch、VM 選單中的 GPU VPN 位址，並重印代碼")
     if not t["first"] <= data["port"] <= t["last"]:
         raise Fail(f"開通碼的容器埠 {data['port']} 不在臺北碼的範圍 {t['first']}–{t['last']}：請臺北 IT 確認 Switch 和 VM 上的 "
                    "taipei-it.py 是同一版")
@@ -1510,6 +1512,9 @@ SITE_HEADER = "# 東京管理員用 tokyo-admin.py 寫入的設定碼；同事�
 
 def claude_role():
     begin("tokyo-claude", "東京管理員：東京 Claude Code 伺服器")
+    if (os.path.exists(state_file("tokyo-jump")) or os.path.exists(P(TUNNEL_DIR))
+            or any(os.path.exists(P(path)) for path in OLD_PROXY_FILES)):
+        raise Fail("這台已有跳板通道設定；請在獨立的東京 Claude Code 伺服器安裝同事端")
     st = load_state()
     if st.get("site"):
         try:
@@ -1593,7 +1598,7 @@ def cl_install(st):
     src = os.path.join(KIT, "tokyo")
     for f in ("install-tp.py", "tp"):
         if not os.path.isfile(os.path.join(src, f)):
-            raise Fail(f"找不到 {os.path.join(src, f)}：請把整個設定包資料夾複製過來")
+            raise Fail(f"找不到 {os.path.join(src, f)}：Claude Code 端需要 tokyo-admin.py、tokyo/install-tp.py 和 tokyo/tp")
     # 每位同事都會執行 /opt 裡的 tp、install-tp.py：設定包要是別人也能改，就可能被換掉
     bad = [f"{p}：{why}" for p in (KIT, src, os.path.join(src, "install-tp.py"), os.path.join(src, "tp"))
            if (why := others_can_modify(p))]

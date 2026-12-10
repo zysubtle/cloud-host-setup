@@ -32,8 +32,7 @@ import termios
 import time
 import unicodedata
 
-# ---- 臺北這邊的設定。改的話，每台機器上的 taipei-it.py 都要改成一樣 ----
-SERVER = "10.41.152.183"             # GPU 伺服器的 IP：Switch 經 VPN 連過去的位址
+# GPU 的 VPN IPv4 在部署時輸入，保存在各管理端自己的進度檔。
 PORT_FIRST, PORT_LAST = 2222, 2299   # 每位同事一個埠；Switch 只能轉送到這個範圍
 
 
@@ -826,8 +825,105 @@ def local_hostkey():
 ROLES_NAME = {"switch": "Switch（雲主機）", "gpu": "GPU 伺服器", "vm": "VM（tp-gpu-vm）", "build": "建置用的電腦"}
 AGAIN = "sudo python3 -I taipei-it.py"
 
-if TEST:      # 測試時，GPU 伺服器的位址改成測試環境的
-    SERVER = os.environ.get("TP_TEST_SERVER", SERVER)
+PROXY_SOCKET = "tp-vm-proxy@.socket"
+
+
+def vpn_ip_error(value):
+    try:
+        ip = ipaddress.IPv4Address(value)
+    except (ValueError, TypeError):
+        return "請輸入單一 IPv4 位址。"
+    if (str(ip) != value or ip in ipaddress.IPv4Network("0.0.0.0/8") or ip.is_multicast
+            or ip.is_reserved or ip.is_link_local or (ip.is_loopback and not TEST)):
+        return "請輸入 Switch 經 VPN 可到達的單播 IPv4 位址。"
+    if ip in ipaddress.IPv4Network("172.31.251.0/30"):
+        return "這是 GPU 主機與 VM 之間的隔離網段，請輸入 VPN 介面的位址。"
+    return None
+
+
+def ask_vpn_ip(role, default=None):
+    ips = local_ipv4s() if role == "gpu" else None
+    if ips is not None:
+        say("這台目前的 IPv4 位址：" + "、".join(ips))
+        if not any(not vpn_ip_error(ip) for ip in ips):
+            raise Stop("請先在 GPU 伺服器啟用 VPN 介面，再執行一次")
+
+    def check(value):
+        err = vpn_ip_error(value)
+        if not err and ips is not None and value not in ips:
+            return "這個位址沒有配置在這台 GPU 伺服器。"
+        return err
+
+    return ask("GPU 伺服器的 VPN IPv4（Switch 連往的目的地）", default, check=check)
+
+
+def init_vpn_ip(st, role):
+    """沿用既有安裝的實際目的地；首次安裝或舊 VM 沒有這項資料時詢問。"""
+    if "gpu_vpn_ip" not in st:
+        old = None
+        if role == "switch" and "relay" in st["done"]:
+            hosts = {d.rpartition(":")[0] for d in relay_current()[1]}
+            if len(hosts) == 1:
+                old = hosts.pop()
+        elif role == "gpu" and "guard" in st["done"]:
+            unit = read_text(P("/etc/systemd/system/" + PROXY_SOCKET)) or ""
+            m = re.search(r"^ListenStream=([0-9.]+):%i$", unit, re.M)
+            if m:
+                old = m.group(1)
+        if old and not vpn_ip_error(old):
+            ok(f"沿用這台已部署的 GPU VPN 位址 {old}，換址可在選單操作")
+        else:
+            default = os.environ.get("TP_TEST_SERVER") if TEST else None
+            old = ask_vpn_ip(role, default)
+        st["gpu_vpn_ip"] = old
+        save_state(st)
+    elif (role == "gpu" and "guard" not in st["done"] and "pending_gpu_vpn_ip" not in st
+          and not os.path.exists(P("/etc/systemd/system/" + PROXY_SOCKET))):
+        # 重開機或多網卡選錯介面時，可在產生 socket、防火牆之前更正。
+        selected = ask_vpn_ip(role, st["gpu_vpn_ip"])
+        if selected != st["gpu_vpn_ip"]:
+            st["gpu_vpn_ip"] = selected
+            st["done"] = [step for step in st["done"] if step != "switch_ip"]
+            save_state(st)
+    if vpn_ip_error(st["gpu_vpn_ip"]):
+        raise Fail("進度檔裡的 GPU VPN IPv4 格式不正確")
+    if "pending_gpu_vpn_ip" in st:
+        change_vpn_ip(st, role)
+
+
+def change_vpn_ip(st, role):
+    old = st["gpu_vpn_ip"]
+    new = st.get("pending_gpu_vpn_ip")
+    if new is None:
+        new = ask_vpn_ip(role, old)
+        if new == old:
+            ok("位址相同")
+            return
+        if role == "gpu":
+            say("套用後會重新啟動轉送埠，既有連線可能中斷。")
+        if not yes(f"將這台使用的 GPU VPN 位址由 {old} 改為 {new}？"):
+            return
+        st["pending_gpu_vpn_ip"] = new
+        save_state(st)
+    elif vpn_ip_error(new):
+        raise Fail("進度檔裡待套用的 GPU VPN IPv4 格式不正確")
+    else:
+        say(f"繼續上次的換址：{old} → {new}")
+    try:
+        if role == "switch":
+            sw_server(new)
+        elif role == "gpu":
+            gpu_server(st, new)
+    except Fail as e:
+        raise Stop(f"位址尚未切換完成，修正後重跑同一支腳本即可繼續：{e}") from e
+    st["gpu_vpn_ip"] = new
+    del st["pending_gpu_vpn_ip"]
+    save_state(st)
+    if role == "switch":
+        sw_show(st)
+        say("請將新的臺北碼交給東京管理員，在東京跳板選「臺北碼換了」。")
+    elif role == "vm":
+        ok("之後產生的開通碼會使用新的 GPU VPN 位址")
 
 
 # ======================================================================
@@ -837,6 +933,7 @@ if TEST:      # 測試時，GPU 伺服器的位址改成測試環境的
 def switch_role():
     begin("taipei-switch", "臺北 IT：Switch")
     st = load_state()
+    init_vpn_ip(st, "switch")
     if "relay" not in st["done"]:
         st["tunnel"] = 1        # 這一版從頭設定
         save_state(st)
@@ -855,19 +952,20 @@ def switch_role():
         st["tunnel"] = 1
         save_state(st)
     run_steps(st, [
-        ("relay", f"貼上東京碼，建立轉送帳號 tp-relay：只接受東京跳板，只能轉到 {SERVER} 的 {PORT_FIRST}–{PORT_LAST} 埠",
+        ("relay", f"貼上東京碼，建立轉送帳號 tp-relay：只接受東京跳板，只能轉到 {st['gpu_vpn_ip']} 的 {PORT_FIRST}–{PORT_LAST} 埠",
          sw_relay),
         ("code", "產生臺北碼，交給東京管理員", sw_code),
     ])
     menu_loop("Switch", [
-        ("1", "登記同事（貼上 VM 產生的開通碼）", lambda: sw_grant()),
+        ("1", "登記同事（貼上 VM 產生的開通碼）", lambda: sw_grant(st)),
         ("2", "移除同事", relay_remove),
         ("3", "列出已登記的同事", lambda: relay("list", check=False)),
         ("4", "檢查設定", lambda: relay("check", check=False)),
-        ("5", "送出測試連線給 GPU 伺服器（GPU 伺服器找 SWITCH_IP 時用）", sw_probe),
+        ("5", "送出測試連線給 GPU 伺服器（GPU 伺服器找 SWITCH_IP 時用）", lambda: sw_probe(st["gpu_vpn_ip"])),
         ("6", "再印一次臺北碼", lambda: sw_show(st)),
         ("7", "東京的出口 IP 改了（貼上新的東京碼）", lambda: sw_relay(st, again=True)),
         ("8", "這台 Switch 的位址或 SSH 埠改了（重新產生臺北碼）", lambda: sw_code(st)),
+        ("9", "更換 GPU 伺服器的 VPN 位址", lambda: change_vpn_ip(st, "switch")),
     ])
 
 
@@ -877,7 +975,7 @@ def sw_relay(st, again=False):
         if again:
             return
         raise Stop("等東京管理員的東京碼")
-    dest = f"{SERVER}:{PORT_FIRST}-{PORT_LAST}"
+    dest = f"{st['gpu_vpn_ip']}:{PORT_FIRST}-{PORT_LAST}"
     say(f"接下來用 setup-relay.sh 建立轉送帳號 tp-relay：只能從 {data['from']} 登入，只能轉送到 {dest}。")
     say("它只改 tp-relay 這個帳號的 sshd 設定；套用前會比對 root 和其他帳號的有效設定，有任何不同就還原。")
     if not yes("執行？"):
@@ -912,21 +1010,35 @@ def sw_show(st):
                  "主機金鑰不符而拒絕連線（不會自動接受新的金鑰）。同事那邊不用做什麼。")
         st["hostkey"] = key
         save_state(st)
-    code_show("TAIPEI", {"switch": st["public"], "port": st["port"], "hostkey": st["hostkey"], "server": SERVER,
+    code_show("TAIPEI", {"switch": st["public"], "port": st["port"], "hostkey": st["hostkey"], "server": st["gpu_vpn_ip"],
                          "first": PORT_FIRST, "last": PORT_LAST}, "東京管理員")
     say("東京管理員在東京跳板上執行 tokyo-admin.py，貼上臺北碼。臺北碼裡有這台 Switch 的位址，只交給東京管理員，"
         "請用公司核准的方式傳送。")
 
 
-def sw_grant():
+def sw_server(server):
+    """切換 Switch 轉送目的地，同事仍使用原來的埠與金鑰。可在部分更新後重試。"""
+    frm, _ = relay_current()
+    if not frm:
+        raise Fail("讀不到 tp-relay 既有的來源限制，請檢查 Switch 的轉送設定")
+    dest = f"{server}:{PORT_FIRST}-{PORT_LAST}"
+    # 即使磁碟上的設定已是新位址，仍要讓 sshd 載入（上次可能在 reload 前中斷）。
+    relay("setup", "--from", frm, dest)
+    for k in relay_keys():
+        host, _, port = k["dest"].rpartition(":")
+        if host != server or k["from"] != frm:
+            relay("add", k["name"], f"{server}:{port}", k["key"])
+    relay("check")
+
+
+def sw_grant(st):
     """登記開通碼裡的通道金鑰：東京跳板為這位同事產生的金鑰，只能轉送到他的容器（GPU 伺服器 IP:容器埠）。"""
     data = code_read("GRANT", "貼上開通碼（直接按 Enter 回到選單）：")
     if not data:
         return
     dest = f"{data['server']}:{data['port']}"
-    if dest not in relay_current()[1]:
-        raise Fail(f"開通碼的目的地 {dest} 不在這台 Switch 能轉送的範圍（{SERVER}:{PORT_FIRST}–{PORT_LAST}）。"
-                   "請確認 VM 和 Switch 上的 taipei-it.py 是同一版，開頭的 SERVER 也相同")
+    if data["server"] != st["gpu_vpn_ip"] or dest not in relay_current()[1]:
+        raise Fail(f"開通碼的目的地 {dest} 與本機轉送設定不符。請核對 VM、Switch 的 GPU VPN 位址，並從 VM 重印開通碼")
     say(f"登記 {data['name']} 的通道金鑰（指紋 {fingerprint(data['tunnel'])}）：只能從東京跳板登入，只能轉送到 {dest}。")
     if relay_register(data["name"], data["tunnel"], dest):
         code_show("GRANT", data, "東京管理員")
@@ -934,11 +1046,11 @@ def sw_grant():
             f"{data['name']} 的容器，再產生連線碼給 {data['name']}。")
 
 
-def sw_probe():
-    say(f"連 {SERVER} 的 {PORT_FIRST} 埠三次。連不上沒關係，只是讓 GPU 伺服器看到從這台送出的封包。")
+def sw_probe(server):
+    say(f"連 {server} 的 {PORT_FIRST} 埠三次。連不上沒關係，只是讓 GPU 伺服器看到從這台送出的封包。")
     for i in range(3):
         try:
-            with socket.create_connection((SERVER, PORT_FIRST), timeout=5):
+            with socket.create_connection((server, PORT_FIRST), timeout=5):
                 r = "連上了"
         except ConnectionRefusedError:
             r = "被拒絕（GPU 伺服器收到了，但那個埠還沒有服務）"
@@ -979,6 +1091,7 @@ ADMIN_KEY_TYPES = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", 
 def gpu_role():
     begin("taipei-gpu", "臺北 IT：GPU 伺服器")
     st = load_state()
+    init_vpn_ip(st, "gpu")
     run_steps(st, [
         ("check", "確認這台是 GPU 伺服器", gpu_check),
         ("packages", "安裝套件：QEMU、libvirt、OVMF、cloud-image-utils、nftables、tcpdump", gpu_packages),
@@ -992,17 +1105,18 @@ def gpu_role():
         ("handoff", "等 VM 開機，印出進 VM 繼續設定的指令", gpu_handoff),
     ])
     menu_loop("GPU 伺服器", [
-        ("1", "檢查（防火牆、VM 的設定、轉送埠）", gpu_status),
+        ("1", "檢查（防火牆、VM 的設定、轉送埠）", lambda: gpu_status(st["gpu_vpn_ip"])),
         ("2", "再印一次進 VM 的指令", lambda: gpu_vm_hint(st)),
         ("3", "重新找 SWITCH_IP（Switch 的來源 IP 改了）", lambda: gpu_switch_ip(st, again=True)),
+        ("4", "更換這台 GPU 伺服器的 VPN 位址", lambda: change_vpn_ip(st, "gpu")),
     ])
 
 
 def gpu_check(st):
     ips = local_ipv4s()
-    if SERVER not in ips:
-        raise Fail(f"這台沒有 {SERVER} 這個位址（目前有 {'、'.join(ips) or '沒有'}）。如果 GPU 伺服器的 IP 不是 {SERVER}，"
-                   "請把每台機器上 taipei-it.py 開頭的 SERVER 改成正確的值")
+    server = st["gpu_vpn_ip"]
+    if server not in ips:
+        raise Fail(f"這台沒有 {server}（目前有 {'、'.join(ips) or '沒有'}），請確認 VPN 介面和部署時選定的位址")
     if not re.search(r"^flags\s*:.*\b(vmx|svm)\b", read_text(P("/proc/cpuinfo")) or "", re.M):
         raise Fail("CPU 的虛擬化功能沒有開：請在 BIOS 開啟 Intel VT-x（AMD 是 SVM），再執行一次")
     missing = [f for f in HOST_FILES if not os.path.exists(os.path.join(KIT, "host", f))]
@@ -1011,7 +1125,7 @@ def gpu_check(st):
     osr = os_release()
     if osr.get("VERSION_ID") != "22.04":
         warn(f"這份設定是照 Ubuntu 22.04 寫的，這台是 {osr.get('PRETTY_NAME', '不明')}")
-    ok(f"{osr.get('PRETTY_NAME', 'Linux')}，有 {SERVER}，CPU 支援虛擬化")
+    ok(f"{osr.get('PRETTY_NAME', 'Linux')}，有 {server}，CPU 支援虛擬化")
 
 
 def gpu_packages(st):
@@ -1252,6 +1366,7 @@ def check_switch_ip(v):
 
 
 def gpu_switch_ip(st, again=False):
+    server = st["gpu_vpn_ip"]
     say("要找出 GPU 伺服器看到的 Switch 來源 IP。VPN 可能會轉換位址，所以實際看一次。")
     c = choose("怎麼找？", [
         ("1", f"現在偵測：這裡等 3 分鐘，請同時在 Switch 上執行 taipei-it.py，選「送出測試連線」"),
@@ -1262,15 +1377,15 @@ def gpu_switch_ip(st, again=False):
         raise Stop("還沒找 SWITCH_IP")
     ip = None
     if c == "1":
-        say(f"等從 Switch 連到 {SERVER} 的 {PORT_FIRST} 埠的封包…")
-        flt = f"tcp[tcpflags] & tcp-syn != 0 and dst host {SERVER} and dst port {PORT_FIRST}"
+        say(f"等從 Switch 連到 {server} 的 {PORT_FIRST} 埠的封包…")
+        flt = f"tcp[tcpflags] & tcp-syn != 0 and dst host {server} and dst port {PORT_FIRST}"
         try:
             r = run(["tcpdump", "-ni", "any", "-c", "1", "-l", flt], check=False, capture=True, timeout=180)
             m = re.search(r"\bIP (\d+\.\d+\.\d+\.\d+)\.\d+ > ", r.stdout or "")
         except Fail:
             m = None
         if not m:
-            raise Fail(f"3 分鐘內沒有收到封包：請確認 Switch 經 VPN 連得到 {SERVER}，中間的防火牆也開了 "
+            raise Fail(f"3 分鐘內沒有收到封包：請確認 Switch 經 VPN 連得到 {server}，中間的防火牆也開了 "
                        f"{PORT_FIRST}–{PORT_LAST}/tcp")
         say(f"收到從 {m.group(1)} 送來的連線。")
         if yes(f"SWITCH_IP 就用 {m.group(1)}？"):
@@ -1293,19 +1408,21 @@ def gpu_firewall(st):
 
 
 def ufw_allow(st):
-    r = run(["ufw", "status"], check=False, capture=True, show=False) if shutil.which("ufw") else None
+    r = run(["ufw", "status"], capture=True, show=False) if shutil.which("ufw") else None
     if r and re.search(r"^Status: active", r.stdout or "", re.M):
         say("這台有啟用 ufw，放行 Switch 連到轉送埠：")
-        run(["ufw", "allow", "proto", "tcp", "from", st["switch_ip"], "to", SERVER, "port",
+        run(["ufw", "allow", "proto", "tcp", "from", st["switch_ip"], "to", st["gpu_vpn_ip"], "port",
              f"{PORT_FIRST}:{PORT_LAST}"])
+        return True
+    return False
 
 
-def ports_in_use():
+def ports_in_use(server):
     """PORT_FIRST–PORT_LAST 裡有別的程式在等連線的位址（tp-vm-proxy 自己的不算）：[說明]。"""
     r = run(["ss", "-Hltnp"], check=False, capture=True, show=False)
     u = run(["systemctl", "list-units", "--type=socket", "--state=listening", "--no-legend", "tp-vm-proxy@*"],
             check=False, capture=True, show=False)
-    ours = {f"{SERVER}:{p}" for p in re.findall(r"tp-vm-proxy@(\d+)\.socket", u.stdout or "")}
+    ours = {f"{server}:{p}" for p in re.findall(r"tp-vm-proxy@(\d+)\.socket", u.stdout or "")}
     busy = []
     for line in (r.stdout or "").splitlines():
         f = line.split()
@@ -1329,8 +1446,18 @@ def set_shell_vars(path, values):
     write_file(path, "\n".join(lines) + "\n", backup=True)
 
 
+def install_proxy_socket(server):
+    template = read_text(os.path.join(KIT, "host", "systemd", PROXY_SOCKET))
+    marker = "@GPU_VPN_IP@"
+    if not template or f"ListenStream={marker}:%i" not in template.splitlines():
+        raise Fail(f"{PROXY_SOCKET} 缺少 VPN 位址佔位符，請使用同一份設定包中的範本")
+    if vpn_ip_error(server):
+        raise Fail("無效的 GPU VPN IPv4")
+    write_file("/etc/systemd/system/" + PROXY_SOCKET, template.replace(marker, server))
+
+
 def gpu_guard(st):
-    busy = ports_in_use()
+    busy = ports_in_use(st["gpu_vpn_ip"])
     if busy:
         raise Fail(f"{PORT_FIRST}–{PORT_LAST} 埠要留給同事的容器（轉送埠；防火牆也會讓這些埠只接受 Switch 連進來），"
                    "但已經有別的程式在用：\n    " + "\n    ".join(busy) + "\n  請先停掉這些程式或改用別的埠，再執行一次")
@@ -1355,9 +1482,9 @@ def gpu_guard(st):
     mkdir("/etc/libvirt/hooks/qemu.d")
     if install_file(os.path.join(KIT, "host", "tp-gpu-vm"), "/etc/libvirt/hooks/qemu.d/tp-gpu-vm", 0o755):
         run(["systemctl", "restart", "libvirtd"])       # 第一次放 hook 後要重新啟動，libvirt 才會用它
-    for u in ("tp-vm-guard.service", "tp-vm-guard.timer", "tp-vm-proxy@.service", "tp-vm-proxy@.socket"):
-        install_file(os.path.join(KIT, "host", "systemd", u), f"/etc/systemd/system/{u}",
-                     replace=[("10.41.152.183", SERVER)])
+    for u in ("tp-vm-guard.service", "tp-vm-guard.timer", "tp-vm-proxy@.service"):
+        install_file(os.path.join(KIT, "host", "systemd", u), f"/etc/systemd/system/{u}")
+    install_proxy_socket(st["gpu_vpn_ip"])
     run(["systemctl", "daemon-reload"])
     run(["systemctl", "enable", "--now", "tp-vm-guard.timer"])
     run(["systemctl", "enable", "--now", *[f"tp-vm-proxy@{p}.socket" for p in range(PORT_FIRST, PORT_LAST + 1)]],
@@ -1512,13 +1639,13 @@ def gpu_vm_hint(st):
     say(f"  {vm_ssh_cmd()} sudo python3 -I taipei-gpu/taipei-it.py vm")
     say("說明：")
     say("  - -R 1080 是 VM 的維護連線：VM 只能經由這條連線連到安裝套件的四個網站，連線一關就又連不出去了。")
-    say(f"  - 你的私鑰不在這台時，可以在自己的電腦執行同樣的指令，加上 -J <你在這台的帳號>@{SERVER}。")
+    say(f"  - 你的私鑰不在這台時，可以在自己的電腦執行同樣的指令，加上 -J <你在這台的帳號>@{st['gpu_vpn_ip']}。")
     say("    這時 VM 是經由你的電腦連到那四個網站。")
     if st.get("vm_hostkey"):
         say(f"  - VM 的主機金鑰指紋：{fingerprint(st['vm_hostkey'])}")
 
 
-def gpu_status():
+def gpu_status(server):
     run(["sh", P("/srv/tp-vm/vm-firewall.sh"), "status"], check=False)
     run(["python3", "-I", P("/srv/tp-vm/tp-vm-check.py"), "guard"], check=False)
     run([*VIRSH, "list", "--all"], check=False)
@@ -1527,9 +1654,27 @@ def gpu_status():
     n = len([x for x in (r.stdout or "").splitlines() if x.strip()])
     want = PORT_LAST - PORT_FIRST + 1
     (ok if n == want else warn)(f"轉送埠：{n} 個在等連線（應該是 {want} 個）")
-    busy = ports_in_use()
+    busy = ports_in_use(server)
     if busy:
         warn(f"{PORT_FIRST}–{PORT_LAST} 埠有別的程式在等連線（防火牆只讓 Switch 連進這些埠）：" + "、".join(busy))
+
+
+def gpu_server(st, server):
+    """可重試：即使上次只更新了 unit 檔，也要套用 systemd 與 ufw 設定。"""
+    target = dict(st, gpu_vpn_ip=server)
+    gpu_check(target)
+    install_proxy_socket(server)
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "restart", *[f"tp-vm-proxy@{p}.socket" for p in range(PORT_FIRST, PORT_LAST + 1)]], show=False)
+    say(f"  $ systemctl restart tp-vm-proxy@{{{PORT_FIRST}..{PORT_LAST}}}.socket")
+    if ufw_allow(target):
+        # 重試時舊規則可能已刪除；其他錯誤仍要留下待完成的進度。
+        removed = run(["ufw", "delete", "allow", "proto", "tcp", "from", st["switch_ip"], "to", st["gpu_vpn_ip"],
+                       "port", f"{PORT_FIRST}:{PORT_LAST}"], check=False, capture=True, env=dict(os.environ, LC_ALL="C"))
+        detail = ((removed.stderr or "") + (removed.stdout or "")).strip()
+        if removed.returncode and not re.fullmatch(r"(?:ERROR: )?Could not delete non-existent rule", detail):
+            raise Fail(f"ufw 未能刪除舊的 GPU VPN 位址規則：{detail}")
+    gpu_status(server)
 
 
 # ======================================================================
@@ -1553,6 +1698,7 @@ def vm_role():
     if os.path.exists(P(APT_PROXY)):
         os.remove(P(APT_PROXY))
         warn(f"移除上次留下的 {APT_PROXY}")
+    init_vpn_ip(st, "vm")
     run_steps(st, [
         ("check", "確認這台是 VM", vm_check),
         ("driver", "安裝 NVIDIA 驅動（經維護連線）", vm_driver),
@@ -1563,15 +1709,16 @@ def vm_role():
     ])
     say("新增同事：選 1，貼上東京管理員給你的申請碼。")
     menu_loop("VM", [
-        ("1", "新增同事（貼上申請碼）", vm_add),
+        ("1", "新增同事（貼上申請碼）", lambda: vm_add(st["gpu_vpn_ip"])),
         ("2", "移除同事", vm_remove),
         ("3", "列出同事和容器", vm_list),
-        ("4", "再印一次某位同事的開通碼", vm_grant_again),
+        ("4", "再印一次某位同事的開通碼", lambda: vm_grant_again(st["gpu_vpn_ip"])),
         ("5", "檢查（防火牆、容器設定）", vm_status),
         ("6", "換新的共用映像（例如加了 Python 套件）", vm_update_image),
         ("7", "更新 VM 的套件（經維護連線）", vm_upgrade),
         ("8", "設定核准給容器的資料目錄（/data，唯讀）", vm_data),
         ("9", "改每個容器的資源上限（記憶體、CPU）", vm_limits),
+        ("10", "更換開通碼使用的 GPU 伺服器 VPN 位址", lambda: change_vpn_ip(st, "vm")),
     ])
 
 
@@ -1902,7 +2049,7 @@ def read_hostkey(u, wait=0):
                    f"sudo docker compose logs tp-gpu-user{u['n']}") from None
 
 
-def show_grant(u, reg):
+def show_grant(u, reg, server):
     if not u.get("tunnel"):
         raise Fail(f"{u['name']} 還沒有通道金鑰（舊版登記的）：請東京管理員在東京跳板上選「登記同事」，"
                    "把產生的申請碼給你，選 1 貼上")
@@ -1913,7 +2060,7 @@ def show_grant(u, reg):
                  "產生新的連線碼給對方，才連得上")
         u["hostkey"] = hk
         reg_save(reg)
-    code_show("GRANT", {"name": u["name"], "key": u["key"], "tunnel": u["tunnel"], "server": SERVER,
+    code_show("GRANT", {"name": u["name"], "key": u["key"], "tunnel": u["tunnel"], "server": server,
                         "port": u["port"], "hostkey": hk, "user": CONTAINER_USER}, "Switch，再交給東京管理員")
     say("接下來：")
     say("  1. 在 Switch 上執行 taipei-it.py，選「登記同事」，貼上這個開通碼（登記東京跳板的通道金鑰）。")
@@ -1921,7 +2068,7 @@ def show_grant(u, reg):
         f" {u['name']}。你不用直接和 {u['name']} 交換代碼。")
 
 
-def vm_add():
+def vm_add(server):
     if not os.path.isdir(P(BUILD)):
         raise Fail("還沒完成這台的設定步驟")
     data = code_read("APPLY", "貼上申請碼（直接按 Enter 回到選單）：")
@@ -1948,7 +2095,7 @@ def vm_add():
                 ok(f"{name} 已經有容器了（{u['port']} 埠），不用重建；{why}。Switch 要用下面的開通碼登記：")
             else:
                 ok(f"{name} 已經有容器了（{u['port']} 埠）。再印一次開通碼：")
-            show_grant(u, reg)
+            show_grant(u, reg, server)
             return
         warn(f"{name} 已經登記了另一把金鑰（指紋 {fingerprint(u['key'])}）。")
         if not yes(f"換成這把新的（指紋 {fingerprint(key)}）？同一個人換金鑰時才選 y；不同的人請用另一個名稱", False):
@@ -1958,7 +2105,7 @@ def vm_add():
         reg_save(reg)
         write_keys(u)
         ok("已經換成新的金鑰，新的連線立即生效（舊的金鑰不能再登入容器）。開通碼也跟著變了：")
-        show_grant(u, reg)
+        show_grant(u, reg, server)
         return
     if u:
         say(f"以前有 {name} 的容器，檔案還在 /srv/tp-gpu/user{u['n']}。")
@@ -1988,7 +2135,7 @@ def vm_add():
     start_container(u["n"])
     read_hostkey(u, wait=60)
     ok(f"{name} 的容器 tp-gpu-user{u['n']} 已經啟動")
-    show_grant(u, reg)
+    show_grant(u, reg, server)
 
 
 def pick_user(reg, prompt):
@@ -2040,11 +2187,11 @@ def vm_list():
         say(f"  {u['name']:<16} {svc:<14} {u['port']} 埠  UID {u['uid']}  {state}")
 
 
-def vm_grant_again():
+def vm_grant_again(server):
     reg = reg_load()
     u = pick_user(reg, "誰的開通碼")
     if u:
-        show_grant(u, reg)
+        show_grant(u, reg, server)
 
 
 def vm_status():
@@ -2187,9 +2334,8 @@ def detect_role():
         if os.path.exists(state_file("taipei-" + r)):
             return r
     ips = local_ipv4s()
-    guess = "vm" if VM_IP in ips else "gpu" if SERVER in ips else None
-    if guess and yes(f"這台看起來是{ROLES_NAME[guess]}，對嗎？"):
-        return guess
+    if VM_IP in ips and yes(f"這台看起來是{ROLES_NAME['vm']}，對嗎？"):
+        return "vm"
     c = choose("這台是哪一台？", [("1", ROLES_NAME["switch"]), ("2", ROLES_NAME["gpu"]), ("3", ROLES_NAME["vm"]),
                                ("4", ROLES_NAME["build"] + "（不用 sudo）")])
     return {"1": "switch", "2": "gpu", "3": "vm", "4": "build"}.get(c)
